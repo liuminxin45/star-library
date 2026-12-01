@@ -6,6 +6,7 @@ $tool = Get-StarUpx -ProjectRoot $projectRoot
 $source = Join-Path $projectRoot "build\$Architecture\StarLibrary.unpacked.exe"
 $folder = Join-Path $projectRoot ("build\$Architecture\packaging-test-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $folder | Out-Null
+try {
 $script:checks = 0
 function Assert-Check([bool]$Condition, [string]$Label) {
     if (!$Condition) { throw "Packaging regression: $Label" }
@@ -53,6 +54,14 @@ try {
 } finally { $ErrorActionPreference = $previousErrorPreference }
 Assert-Check ($wrapperExit -eq 1) 'build entrypoint propagates argument validation failure'
 "$script:checks packaging checks passed ($Architecture)."
+} finally {
+    $buildArch = [IO.Path]::GetFullPath((Join-Path $projectRoot "build\$Architecture"))
+    $resolvedFolder = [IO.Path]::GetFullPath($folder)
+    if ($resolvedFolder.StartsWith($buildArch + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -and
+        (Test-Path -LiteralPath $resolvedFolder)) {
+        Remove-Item -LiteralPath $resolvedFolder -Recurse -Force
+    }
+}
 # The deliberately rejected child process leaves LASTEXITCODE=1. Report the
 # test suite's success explicitly so CI does not reuse that expected failure.
 exit 0

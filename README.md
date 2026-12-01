@@ -2,7 +2,7 @@
 
 <img src="docs/images/project-logo.png" width="160" alt="star-library logo" />
 
-**约 167 KB 的 GitHub Stars 管理器，让收藏不再吃灰。**
+**约 196 KB 的 GitHub Stars 管理器，让收藏不再吃灰。**
 
 把收藏过的项目整理成中文项目库：看懂项目用途、搜索已有收藏，再根据兴趣发现值得尝试的新工具。
 
@@ -10,7 +10,7 @@
 
 [下载 Windows x64](https://github.com/liuminxin45/star-library/releases/latest/download/StarLibrary.exe) · [版本与校验值](https://github.com/liuminxin45/star-library/releases/latest) · [使用说明](docs/build-and-usage.md) · [English](README.en.md)
 
-当前 [0.0.11 x64 发布版](https://github.com/liuminxin45/star-library/releases/tag/0.0.11)仅 166,912 字节（约 167 KB），经 UPX 压缩，下载一个 exe 即可使用。
+当前 [0.0.12 x64 发布版](https://github.com/liuminxin45/star-library/releases/tag/0.0.12)仅 196,096 字节（约 196 KB），经 UPX 压缩，支持 HiDPI 图标与深浅双色原生界面，下载一个 exe 即可使用。
 
 适用于 Windows 10/11，无需额外运行环境。GitHub 同步需要你自己的 Token；AI 功能需要自行配置兼容 Chat Completions 的模型服务，可能产生服务费用。
 
@@ -29,7 +29,7 @@ GitHub 继续保存你的 Star 关系；Star Library 在本机维护可搜索的
 | 你遇到的问题 | Star Library 的做法 |
 | --- | --- |
 | 收藏太多，忘了项目是做什么的 | AI 生成中文概括，在卡片中直接查看；没有概括时显示原始 About |
-| 想找回以前收藏的工具 | 搜索收藏，按语言筛选、排序，点击卡片打开 GitHub |
+| 想找回以前收藏的工具 | 支持搜索名称、描述、话题与笔记，按语言筛选排序，一键清空/重置条件，点击卡片打开 GitHub |
 | 想整理积累的收藏，又怕中途失败 | 增量补齐未完成项目，成功逐项保存；取消或重启后可继续 |
 | 想知道自己最近关注什么 | 根据收藏生成兴趣画像，了解关注的主题与倾向 |
 | 想发现相关的新工具 | 结合收藏主题、兴趣画像与“不感兴趣”反馈，精选新的实用项目 |
@@ -90,7 +90,7 @@ GitHub 继续保存你的 Star 关系；Star Library 在本机维护可搜索的
 .\build.cmd -Architecture x64 -Test
 ```
 
-正式分发仅需 `StarLibrary.exe`，当前 x64 版经 UPX 压缩约 167 KB，仅依赖 Windows 系统 DLL。构建验证解压还原一致性并保留 400,000 字节上限。[完整构建与测试说明](docs/build-and-usage.md)。
+正式分发仅需 `StarLibrary.exe`，当前 x64 版经 UPX 压缩约 196 KB，仅依赖 Windows 系统 DLL。构建验证解压还原一致性并保留 400,000 字节上限。[完整构建与测试说明](docs/build-and-usage.md)。
 
 ## 反馈与支持
 

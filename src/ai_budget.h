@@ -1,5 +1,5 @@
 /* Conservative sizing without a tokenizer or provider SDK. */
-static unsigned ai_estimate(const char *text) {
+static unsigned ai_estimate_body(const char *text) {
     unsigned ascii = 0, unicode = 0;
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
         if (*p < 128)
@@ -7,7 +7,10 @@ static unsigned ai_estimate(const char *text) {
         else if ((*p & 0xc0) != 0x80)
             unicode++;
     }
-    return (ascii + 2) / 3 + unicode * 2 + 32;
+    return (ascii + 2) / 3 + unicode * 2;
+}
+static unsigned ai_estimate(const char *text) {
+    return ai_estimate_body(text) + 32;
 }
 static unsigned ai_budget_output(size_t count, bool summary) {
     return 128 + (unsigned)count * (summary ? 128 : 256);
@@ -25,57 +28,59 @@ static uint64_t ai_budget_key(const char *url, const char *model) {
 static unsigned ai_budget_input(unsigned context) {
     return context * 3 / 8;
 }
-static bool ai_pack(Library *l, Buffer *out, J *repos, bool summary, size_t description_limit) {
-    J *items = yyjson_mut_arr(l->doc), *repo;
+static bool ai_pack_item(Buffer *out, J *repo, bool summary, size_t description_limit) {
+    buf_add(out, "{\"id\":");
+    buf_num(out, jnum(repo, "id"));
+    buf_add(out, ",\"n\":");
+    buf_json_string(out, jstr(repo, "full_name"));
+    bool use_readme = summary && !repo_has_material(repo);
+    const char *description = use_readme ? jstr(repo, "readme_excerpt") : jstr(repo, "description");
+    if (*description) {
+        size_t dlimit = (use_readme && description_limit >= 1600) ? 2400 : description_limit;
+        buf_add(out, ",\"d\":");
+        append_data_string(out, description, dlimit);
+    }
+    const char *lang = jstr(repo, "language");
+    if (*lang) {
+        buf_add(out, ",\"l\":");
+        buf_json_string(out, lang);
+    }
+    const char *from[] = {"topics", "tags"}, *to[] = {"t", "g"};
+    for (unsigned k = 0; k < (summary ? 1u : 2u); k++) {
+        J *arr = jget(repo, from[k]), *v;
+        size_t x, count, written = 0;
+        yyjson_mut_arr_foreach(arr, x, count, v) {
+            if (written == 8)
+                break;
+            const char *s = yyjson_mut_get_str(v);
+            if (!s)
+                continue;
+            if (!written) {
+                buf_add(out, ",\"");
+                buf_add(out, to[k]);
+                buf_add(out, "\":[");
+            } else {
+                buf_add(out, ",");
+            }
+            append_data_string(out, s, 128);
+            written++;
+        }
+        if (written)
+            buf_add(out, "]");
+    }
+    buf_add(out, "}");
+    return !out->failed;
+}
+static bool ai_pack(Buffer *out, J *repos, bool summary, size_t description_limit) {
+    buf_add(out, "[");
+    J *repo;
     size_t i, n;
     yyjson_mut_arr_foreach(repos, i, n, repo) {
-        J *item = yyjson_mut_obj(l->doc);
-        jnumber(l, item, "id", jnum(repo, "id"));
-        jtext(l, item, "n", jstr(repo, "full_name"));
-        const char *description =
-            summary && !repo_has_material(repo) ? jstr(repo, "readme_excerpt") : jstr(repo, "description");
-        if (*description) {
-            Buffer text = {0};
-            append_data_string(&text, description,
-                               summary && !repo_has_material(repo) ? 2400 : description_limit);
-            yyjson_doc *d = text.failed ? NULL : yyjson_read(text.data, text.len, 0);
-            if (!d) {
-                buf_drop(&text);
-                return false;
-            }
-            jset(l, item, "d", yyjson_val_mut_copy(l->doc, yyjson_doc_get_root(d)));
-            yyjson_doc_free(d);
-            buf_drop(&text);
-        }
-        if (*jstr(repo, "language"))
-            jtext(l, item, "l", jstr(repo, "language"));
-        const char *from[] = {"topics", "tags"}, *to[] = {"t", "g"};
-        for (unsigned k = 0; k < (summary ? 1u : 2u); k++) {
-            J *values = yyjson_mut_arr(l->doc), *v;
-            size_t x, count;
-            yyjson_mut_arr_foreach(jget(repo, from[k]), x, count, v) {
-                if (x == 8)
-                    break;
-                Buffer text = {0};
-                append_data_string(&text, yyjson_mut_get_str(v), 128);
-                yyjson_doc *d = text.failed ? NULL : yyjson_read(text.data, text.len, 0);
-                if (!d) {
-                    buf_drop(&text);
-                    return false;
-                }
-                yyjson_mut_arr_append(values, yyjson_val_mut_copy(l->doc, yyjson_doc_get_root(d)));
-                yyjson_doc_free(d);
-                buf_drop(&text);
-            }
-            if (yyjson_mut_arr_size(values))
-                jset(l, item, to[k], values);
-        }
-        yyjson_mut_arr_append(items, item);
+        if (i)
+            buf_add(out, ",");
+        if (!ai_pack_item(out, repo, summary, description_limit))
+            return false;
     }
-    char *json = yyjson_mut_val_write(items, 0, NULL);
-    bool ok = json != NULL;
-    if (json)
-        buf_add(out, json);
-    free(json);
-    return ok && !out->failed;
+    buf_add(out, "]");
+    return !out->failed;
 }

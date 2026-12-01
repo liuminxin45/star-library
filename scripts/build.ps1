@@ -14,6 +14,7 @@ if (!(Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio Installer / vswhe
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vsPath) { throw 'Install VS2022 C++ Build Tools and a Windows SDK.' }
 $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+$env:PATH = ($env:PATH -replace '[\r\n]+', '')
 $env:STAR_BUILD_VCVARS = $vcvars
 Push-Location $PSScriptRoot
 try { $environmentLines = & $env:ComSpec /d /c environment.cmd $Architecture }
@@ -29,7 +30,7 @@ Push-Location $projectRoot
 try {
     & rc.exe /nologo /fo "$outDir\app.res" app.rc
     if ($LASTEXITCODE -ne 0) { throw 'Resource compilation failed.' }
-    $common = @('/nologo','/std:c17','/utf-8','/O1','/GL','/Gy','/Gw','/MT','/W4','/D_CRT_SECURE_NO_WARNINGS','/DYYJSON_DISABLE_FILE=1','/DYYJSON_DISABLE_UTILS=1','/DYYJSON_DISABLE_NON_STANDARD=1','/DYYJSON_DISABLE_INCR_READER=1','/DYYJSON_READER_DEPTH_LIMIT=64','/Isrc','/Ivendor\yyjson')
+    $common = @('/nologo','/std:c17','/utf-8','/O1','/GL','/Gy','/Gw','/MT','/W4','/WX','/D_CRT_SECURE_NO_WARNINGS','/DYYJSON_DISABLE_FILE=1','/DYYJSON_DISABLE_UTILS=1','/DYYJSON_DISABLE_NON_STANDARD=1','/DYYJSON_DISABLE_INCR_READER=1','/DYYJSON_READER_DEPTH_LIMIT=64','/Isrc','/Ivendor\yyjson')
     if (!$FastJsonNumbers) { $common += '/DYYJSON_DISABLE_FAST_FP_CONV=1' }
     $coreSources = @('src\core.c','src\storage.c','src\network.c','src\json.c','src\avatar.c')
     $libraries = @('user32.lib','gdi32.lib','shell32.lib','ole32.lib','comdlg32.lib','comctl32.lib','dwmapi.lib','d2d1.lib','dwrite.lib','winhttp.lib','crypt32.lib','advapi32.lib','uxtheme.lib','imm32.lib','windowscodecs.lib')

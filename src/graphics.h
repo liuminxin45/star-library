@@ -16,8 +16,14 @@ static void com_release(Com p) {
         COM_CALL(p, 2, ULONG(STDMETHODCALLTYPE *)(void *))(p);
 }
 typedef struct {
-    Com factory, write, target, brush, gradient, formats[8];
-    unsigned gradient_color;
+    const unsigned char *pixels;
+    uint64_t tag, tick;
+    Com bitmap;
+} BitmapSlot;
+typedef struct {
+    Com factory, write, stroke_round, target, brush, formats[8];
+    BitmapSlot bitmaps[64];
+    uint64_t bitmap_tick;
     float scale;
     UINT dpi;
 } Graphics;
@@ -36,15 +42,21 @@ static D2D1_RECT_F rectf(float x, float y, float w, float h) {
     return r;
 }
 static void gfx_target_free(Graphics *g) {
-    com_release(g->gradient);
+    for (int i = 0; i < 64; i++) {
+        com_release(g->bitmaps[i].bitmap);
+        g->bitmaps[i].bitmap = NULL;
+        g->bitmaps[i].pixels = NULL;
+        g->bitmaps[i].tag = g->bitmaps[i].tick = 0;
+    }
     com_release(g->brush);
     com_release(g->target);
-    g->gradient = g->brush = g->target = NULL;
+    g->brush = g->target = NULL;
 }
 static void gfx_free(Graphics *g) {
     gfx_target_free(g);
     for (int i = 0; i < 8; i++)
         com_release(g->formats[i]);
+    com_release(g->stroke_round);
     com_release(g->write);
     com_release(g->factory);
     memset(g, 0, sizeof(*g));
@@ -53,22 +65,44 @@ static bool gfx_init(Graphics *g) {
     HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d_factory_iid, NULL, &g->factory);
     if (FAILED(hr))
         return false;
+    D2D1_STROKE_STYLE_PROPERTIES sp = {0};
+    sp.startCap = D2D1_CAP_STYLE_ROUND;
+    sp.endCap = D2D1_CAP_STYLE_ROUND;
+    sp.dashCap = D2D1_CAP_STYLE_ROUND;
+    sp.lineJoin = D2D1_LINE_JOIN_ROUND;
+    sp.miterLimit = 10.0f;
+    hr = COM_CALL(g->factory, 11,
+                  HRESULT(STDMETHODCALLTYPE *)(void *, const D2D1_STROKE_STYLE_PROPERTIES *, const float *,
+                                               UINT32, void **))(g->factory, &sp, NULL, 0, &g->stroke_round);
+    if (FAILED(hr))
+        return false;
     hr = DWriteCreateFactory(0, &dwrite_factory_iid, (IUnknown **)&g->write);
     if (FAILED(hr))
         return false;
-    const float sizes[] = {12, 13, 14, 16, 20, 26, 34, 11};
+    /* Refined typographic scale:
+       0: 12 regular (compact metadata), 1: 13 regular + 20px line spacing (card summaries, labels),
+       2: 14 regular (inactive nav, empty copy), 3: 15 semibold (card titles, active nav),
+       4: 20 semibold (page titles & section headers), 5: 15 regular + 25px line spacing (narrative),
+       6: 14.5 bold (sidebar brand wordmark), 7: 13 semibold (primary/active controls). */
+    const float sizes[] = {12.0f, 13.0f, 14.0f, 15.0f, 20.0f, 15.0f, 14.5f, 13.0f};
+    const int weights[] = {400, 400, 400, 600, 600, 400, 700, 600};
     for (int i = 0; i < 8; i++) {
         hr = COM_CALL(g->write, 15,
                       HRESULT(STDMETHODCALLTYPE *)(void *, const wchar_t *, void *, int, int, int, float,
                                                    const wchar_t *, void **))(
-            g->write, L"Segoe UI", NULL, (i >= 4 && i <= 6) ? 600 : 400, 0, 5, sizes[i], L"zh-CN",
-            &g->formats[i]);
+            g->write, L"Segoe UI", NULL, weights[i], 0, 5, sizes[i], L"zh-CN", &g->formats[i]);
         if (FAILED(hr))
             return false;
         COM_CALL(g->formats[i], 4, HRESULT(STDMETHODCALLTYPE *)(void *, int))(
             g->formats[i], 2); /* DWRITE_PARAGRAPH_ALIGNMENT_CENTER */
         COM_CALL(g->formats[i], 5, HRESULT(STDMETHODCALLTYPE *)(void *, int))(
             g->formats[i], 1); /* no wrap; call sites opt in */
+        if (i == 1)
+            COM_CALL(g->formats[i], 10, HRESULT(STDMETHODCALLTYPE *)(void *, int, float, float))(
+                g->formats[i], 1, 20.0f, 15.5f);
+        else if (i == 5)
+            COM_CALL(g->formats[i], 10, HRESULT(STDMETHODCALLTYPE *)(void *, int, float, float))(
+                g->formats[i], 1, 25.0f, 19.5f);
         struct {
             int granularity;
             UINT32 delimiter, count;
@@ -89,6 +123,8 @@ static bool gfx_target(Graphics *g, HWND hwnd, UINT dpi) {
     GetClientRect(hwnd, &r);
     g->dpi = dpi;
     g->scale = dpi / 96.0f;
+    if (r.right <= 0 || r.bottom <= 0)
+        return false;
     if (g->target)
         return true;
     D2D1_RENDER_TARGET_PROPERTIES props = {0};
@@ -156,11 +192,14 @@ static void gfx_begin(Graphics *g, unsigned color) {
     COM_CALL(g->target, 48, void(STDMETHODCALLTYPE *)(void *))(g->target);
     COM_CALL(g->target, 47, void(STDMETHODCALLTYPE *)(void *, const D2D1_COLOR_F *))(g->target, &c);
 }
-static void gfx_end(Graphics *g) {
+static bool gfx_end(Graphics *g) {
     HRESULT hr = COM_CALL(g->target, 49,
                           HRESULT(STDMETHODCALLTYPE *)(void *, UINT64 *, UINT64 *))(g->target, NULL, NULL);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
         gfx_target_free(g);
+        return false;
+    }
+    return true;
 }
 static void gfx_fill(Graphics *g, float x, float y, float w, float h, float radius, unsigned color,
                      float alpha) {
@@ -171,49 +210,71 @@ static void gfx_fill(Graphics *g, float x, float y, float w, float h, float radi
     COM_CALL(g->target, 19,
              void(STDMETHODCALLTYPE *)(void *, const D2D1_ROUNDED_RECT *, void *))(g->target, &r, g->brush);
 }
-static void gfx_background(Graphics *g, float x, float y, float w, float h, bool light) {
-    unsigned from = light ? 0xf1f4fa : 0x172131, to = light ? 0xf7f8fa : 0x10151f;
-    if (g->gradient && g->gradient_color != from) {
-        com_release(g->gradient);
-        g->gradient = NULL;
-    }
-    if (!g->gradient) {
-        D2D1_GRADIENT_STOP stops[2] = {{0, rgba(from, 1)}, {1, rgba(to, 1)}};
-        Com collection = NULL;
-        HRESULT hr =
-            COM_CALL(g->target, 9,
-                     HRESULT(STDMETHODCALLTYPE *)(void *, const D2D1_GRADIENT_STOP *, UINT32, int, int,
-                                                  void **))(g->target, stops, 2, 0, 0, &collection);
-        if (SUCCEEDED(hr)) {
-            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = {{0, 0}, {850, 900}};
-            COM_CALL(g->target, 10,
-                     HRESULT(STDMETHODCALLTYPE *)(void *, const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES *,
-                                                  const D2D1_BRUSH_PROPERTIES *, void *, void **))(
-                g->target, &props, NULL, collection, &g->gradient);
-            com_release(collection);
-            g->gradient_color = from;
-        }
-    }
-    if (g->gradient) {
-        D2D1_RECT_F r = rectf(x, y, w, h);
-        COM_CALL(g->target, 17, void(STDMETHODCALLTYPE *)(void *, const D2D1_RECT_F *, void *))(g->target, &r,
-                                                                                                g->gradient);
-    }
-}
-static void gfx_border(Graphics *g, float x, float y, float w, float h, float radius, unsigned color,
-                       float alpha) {
+static void gfx_border_w(Graphics *g, float x, float y, float w, float h, float radius, unsigned color,
+                         float alpha, float stroke_w) {
+    if (w <= 0 || h <= 0)
+        return;
     D2D1_ROUNDED_RECT r = {rectf(x, y, w, h), radius, radius};
     gfx_color(g, color, alpha);
     COM_CALL(g->target, 18,
              void(STDMETHODCALLTYPE *)(void *, const D2D1_ROUNDED_RECT *, void *, float, void *))(
-        g->target, &r, g->brush, 1.0f, NULL);
+        g->target, &r, g->brush, stroke_w, NULL);
 }
-static void gfx_line(Graphics *g, float x1, float y1, float x2, float y2, unsigned color, float width) {
+static void gfx_border(Graphics *g, float x, float y, float w, float h, float radius, unsigned color,
+                       float alpha) {
+    gfx_border_w(g, x, y, w, h, radius, color, alpha, 1.0f);
+}
+static void gfx_line_a(Graphics *g, float x1, float y1, float x2, float y2, unsigned color, float alpha,
+                       float width, bool round_cap) {
     D2D1_POINT_2F a = {x1, y1}, b = {x2, y2};
-    gfx_color(g, color, 1);
+    gfx_color(g, color, alpha);
     COM_CALL(g->target, 15,
              void(STDMETHODCALLTYPE *)(void *, D2D1_POINT_2F, D2D1_POINT_2F, void *, float, void *))(
-        g->target, a, b, g->brush, width, NULL);
+        g->target, a, b, g->brush, width, round_cap ? g->stroke_round : NULL);
+}
+static void gfx_line(Graphics *g, float x1, float y1, float x2, float y2, unsigned color, float width) {
+    gfx_line_a(g, x1, y1, x2, y2, color, 1.0f, width, false);
+}
+static void gfx_circle_fill(Graphics *g, float cx, float cy, float radius, unsigned color, float alpha) {
+    D2D1_ELLIPSE e = {{cx, cy}, radius, radius};
+    gfx_color(g, color, alpha);
+    COM_CALL(g->target, 21, void(STDMETHODCALLTYPE *)(void *, const D2D1_ELLIPSE *, void *))(g->target, &e,
+                                                                                              g->brush);
+}
+static void gfx_circle_stroke(Graphics *g, float cx, float cy, float radius, unsigned color, float alpha,
+                              float width) {
+    D2D1_ELLIPSE e = {{cx, cy}, radius, radius};
+    gfx_color(g, color, alpha);
+    COM_CALL(g->target, 20, void(STDMETHODCALLTYPE *)(void *, const D2D1_ELLIPSE *, void *, float, void *))(
+        g->target, &e, g->brush, width, g->stroke_round);
+}
+static void gfx_poly(Graphics *g, const D2D1_POINT_2F *pts, unsigned count, bool closed, bool fill,
+                     unsigned color, float alpha, float width) {
+    if (!pts || count < 2)
+        return;
+    Com path = NULL, sink = NULL;
+    if (FAILED(COM_CALL(g->factory, 10, HRESULT(STDMETHODCALLTYPE *)(void *, void **))(g->factory, &path)))
+        return;
+    if (SUCCEEDED(COM_CALL(path, 17, HRESULT(STDMETHODCALLTYPE *)(void *, void **))(path, &sink))) {
+        COM_CALL(sink, 5, void(STDMETHODCALLTYPE *)(void *, D2D1_POINT_2F, int))(
+            sink, pts[0], fill ? 0 /* FILLED */ : 1 /* HOLLOW */);
+        COM_CALL(sink, 6, void(STDMETHODCALLTYPE *)(void *, const D2D1_POINT_2F *, UINT32))(sink, pts + 1,
+                                                                                            count - 1);
+        COM_CALL(sink, 8, void(STDMETHODCALLTYPE *)(void *, int))(sink, closed ? 1 /* CLOSED */ : 0);
+        if (SUCCEEDED(COM_CALL(sink, 9, HRESULT(STDMETHODCALLTYPE *)(void *))(sink))) {
+            gfx_color(g, color, alpha);
+            if (fill)
+                COM_CALL(g->target, 23,
+                         void(STDMETHODCALLTYPE *)(void *, void *, void *, void *))(g->target, path,
+                                                                                    g->brush, NULL);
+            else
+                COM_CALL(g->target, 22,
+                         void(STDMETHODCALLTYPE *)(void *, void *, void *, float, void *))(
+                    g->target, path, g->brush, width, g->stroke_round);
+        }
+        com_release(sink);
+    }
+    com_release(path);
 }
 static void gfx_text_w(Graphics *g, const wchar_t *s, float x, float y, float w, float h, int font,
                        unsigned color, bool wrap) {
@@ -221,11 +282,18 @@ static void gfx_text_w(Graphics *g, const wchar_t *s, float x, float y, float w,
         return;
     D2D1_RECT_F r = rectf(x, y, w, h);
     Com f = g->formats[font];
-    COM_CALL(f, 5, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, wrap ? 0 : 1);
+    if (wrap) {
+        COM_CALL(f, 4, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, 0); /* top-align wrapped prose */
+        COM_CALL(f, 5, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, 0); /* wrap */
+    }
     gfx_color(g, color, 1);
     COM_CALL(g->target, 27,
              void(STDMETHODCALLTYPE *)(void *, const wchar_t *, UINT32, void *, const D2D1_RECT_F *, void *,
-                                       int, int))(g->target, s, (UINT32)wcslen(s), f, &r, g->brush, 2, 0);
+                                       int, int))(g->target, s, (UINT32)wcslen(s), f, &r, g->brush, 6, 0);
+    if (wrap) {
+        COM_CALL(f, 5, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, 1); /* restore no-wrap */
+        COM_CALL(f, 4, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, 2); /* restore center */
+    }
 }
 static void gfx_text(Graphics *g, const char *s, float x, float y, float w, float h, int font, unsigned color,
                      bool wrap) {
@@ -247,23 +315,42 @@ static void gfx_text_center(Graphics *g, const char *s, float x, float y, float 
     gfx_text(g, s, x, y, w, h, font, color, false);
     COM_CALL(f, 3, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, 0);
 }
-static void gfx_avatar(Graphics *g, const unsigned char *pixels, float x, float y, float size) {
+static void gfx_avatar(Graphics *g, const unsigned char *pixels, uint64_t tag, float x, float y, float size) {
     if (!pixels)
         return;
-    D2D1_SIZE_U dimensions = {64, 64};
-    D2D1_BITMAP_PROPERTIES props = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96, 96};
-    Com bitmap = NULL;
-    HRESULT hr = COM_CALL(g->target, 4,
-                          HRESULT(STDMETHODCALLTYPE *)(void *, D2D1_SIZE_U, const void *, UINT32,
-                                                       const D2D1_BITMAP_PROPERTIES *, void **))(
-        g->target, dimensions, pixels, 256, &props, &bitmap);
-    if (SUCCEEDED(hr)) {
-        D2D1_RECT_F dest = rectf(x, y, size, size);
-        COM_CALL(g->target, 26,
-                 void(STDMETHODCALLTYPE *)(void *, void *, const D2D1_RECT_F *, float, int,
-                                           const D2D1_RECT_F *))(g->target, bitmap, &dest, 1.0f, 1, NULL);
-        com_release(bitmap);
+    BitmapSlot *slot = NULL, *old = NULL;
+    for (int i = 0; i < 64; i++) {
+        BitmapSlot *b = &g->bitmaps[i];
+        if (b->bitmap && b->pixels == pixels && b->tag == tag) {
+            slot = b;
+            break;
+        }
+        if (!b->bitmap && !slot)
+            slot = b;
+        else if (b->bitmap && (!old || b->tick < old->tick))
+            old = b;
     }
+    if (!slot)
+        slot = old;
+    if (!slot->bitmap || slot->pixels != pixels || slot->tag != tag) {
+        com_release(slot->bitmap);
+        slot->bitmap = NULL;
+        D2D1_SIZE_U dimensions = {64, 64};
+        D2D1_BITMAP_PROPERTIES props = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96, 96};
+        HRESULT hr = COM_CALL(g->target, 4,
+                              HRESULT(STDMETHODCALLTYPE *)(void *, D2D1_SIZE_U, const void *, UINT32,
+                                                           const D2D1_BITMAP_PROPERTIES *, void **))(
+            g->target, dimensions, pixels, 256, &props, &slot->bitmap);
+        if (FAILED(hr))
+            return;
+        slot->pixels = pixels;
+        slot->tag = tag;
+    }
+    slot->tick = ++g->bitmap_tick;
+    D2D1_RECT_F dest = rectf(x, y, size, size);
+    COM_CALL(g->target, 26,
+             void(STDMETHODCALLTYPE *)(void *, void *, const D2D1_RECT_F *, float, int,
+                                       const D2D1_RECT_F *))(g->target, slot->bitmap, &dest, 1.0f, 1, NULL);
 }
 static float gfx_text_width(Graphics *g, const char *s, int font) {
     wchar_t *t = wide(s);
@@ -297,6 +384,7 @@ static float gfx_text_height(Graphics *g, const char *s, float width, int font) 
                           HRESULT(STDMETHODCALLTYPE *)(void *, const wchar_t *, UINT32, void *, float, float,
                                                        void **))(g->write, t, (UINT32)wcslen(t), f, width,
                                                                  1000000.0f, &layout);
+    COM_CALL(f, 5, HRESULT(STDMETHODCALLTYPE *)(void *, int))(f, 1);
     mem_free(t);
     if (FAILED(hr))
         return 24;

@@ -9,10 +9,13 @@ if (!$ArtifactRoot) { $ArtifactRoot=Join-Path $projectRoot 'artifacts' }
 $artifactRoot=[IO.Path]::GetFullPath($ArtifactRoot)
 New-Item -ItemType Directory -Path $artifactRoot -Force | Out-Null
 Add-Type -AssemblyName System.Drawing
+$dataDir=Join-Path $artifactRoot ('verify-data-'+[Guid]::NewGuid().ToString('N'))
+try {
 $reportPath=Join-Path $artifactRoot 'ui-tests.txt'
-$testApp=Start-Process -FilePath $checkExecutable -ArgumentList @('--ui-test',('"'+$reportPath+'"')) -WindowStyle Hidden -PassThru
+$testApp=Start-Process -FilePath $checkExecutable -ArgumentList @('--ui-test',('"'+$reportPath+'"'),'--data-dir',('"'+$dataDir+'"')) -WindowStyle Hidden -PassThru
 if (!$testApp.WaitForExit(15000) -or $testApp.ExitCode -ne 0) { throw 'Native UI integration checks failed.' }
 Get-Content -LiteralPath $reportPath
+if (Test-Path -LiteralPath ($reportPath+'.bmp')) { Remove-Item -LiteralPath ($reportPath+'.bmp') -Force }
 $views=@(
     @{Name='library-dark';Args=@('--preview')},
     @{Name='library-light';Args=@('--preview','--light')},
@@ -56,7 +59,7 @@ $views=@(
 foreach ($view in $views) {
     $bmp=Join-Path $artifactRoot ($view.Name+'.bmp')
     $png=Join-Path $artifactRoot ($view.Name+'.png')
-    $viewArgs=$view.Args+@('--capture',('"'+$bmp+'"'))
+    $viewArgs=$view.Args+@('--capture',('"'+$bmp+'"'),'--data-dir',('"'+$dataDir+'"'))
     for ($attempt=0; $attempt -lt 2; $attempt++) {
         $captureApp=Start-Process -FilePath $Executable -ArgumentList $viewArgs -WindowStyle Hidden -PassThru
         if ($captureApp.WaitForExit(20000)) {
@@ -73,5 +76,12 @@ foreach ($view in $views) {
         $dimensions="$($image.Width)x$($image.Height)"
         $image.Save($png,[System.Drawing.Imaging.ImageFormat]::Png)
     } finally { $image.Dispose() }
+    if (Test-Path -LiteralPath $bmp) { Remove-Item -LiteralPath $bmp -Force }
     Write-Output "$($view.Name): $dimensions -> $png"
+}
+} finally {
+    $resolvedData=[IO.Path]::GetFullPath($dataDir)
+    if ($resolvedData.StartsWith($artifactRoot+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedData)) {
+        Remove-Item -LiteralPath $resolvedData -Recurse -Force
+    }
 }

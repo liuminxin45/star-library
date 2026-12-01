@@ -1,6 +1,6 @@
 # Star Library
 
-**A GitHub Stars manager in about 167 KB.**
+**A GitHub Stars manager in about 196 KB.**
 
 Browse your saved repositories with AI-generated Chinese summaries, explore your interests, and discover useful tools based on what you star.
 
@@ -8,7 +8,7 @@ Browse your saved repositories with AI-generated Chinese summaries, explore your
 
 [Download for Windows x64](https://github.com/liuminxin45/star-library/releases/latest/download/StarLibrary.exe) · [Releases & checksums](https://github.com/liuminxin45/star-library/releases/latest) · [简体中文](README.md)
 
-The current [0.0.11 x64 release](https://github.com/liuminxin45/star-library/releases/tag/0.0.11) is 166,912 bytes (about 167 KB), compressed with UPX. Download one executable and run it.
+The current [0.0.12 x64 release](https://github.com/liuminxin45/star-library/releases/tag/0.0.12) is 196,096 bytes (about 196 KB), compressed with UPX, with HiDPI multi-resolution icons and light/dark native themes. Download one executable and run it.
 
 Runs on Windows 10/11 with no additional runtime. The interface and AI summaries are primarily in Chinese. GitHub features require your own token; AI features require a separately configured Chat Completions-compatible service, which may charge for usage.
 
@@ -17,7 +17,7 @@ Runs on Windows 10/11 with no additional runtime. The interface and AI summaries
 ## What you can do
 
 - **Understand saved projects** with short Chinese summaries, falling back to the original About when no summary is available.
-- **Find a tool you saved** with search, language filters, and sorting. Open a repository directly from its card.
+- **Find a tool you saved** with instant search across names, descriptions, topics, and notes, quick clear/reset actions, language filters, and sorting. Open a repository directly from its card.
 - **Organize at your own pace** with incremental AI processing. Results are saved per project, so you can resume after cancellation, failure, or restart.
 - **Explore your interests** through a profile based on your starred repositories. Stars reflect interests, not proof of professional ability.
 - **Discover useful projects** based on your collection and feedback. Recommendations prioritize practical tools with at least 100 Stars; star counts do not guarantee quality or stability.
@@ -60,7 +60,7 @@ Implemented in C17 with Win32, Direct2D, and DirectWrite. Install Visual Studio 
 .\build.cmd -Architecture x64 -Test
 ```
 
-Only `StarLibrary.exe` is needed for distribution. The current x64 release is about 167 KB with UPX compression and requires only Windows system DLLs. The build verifies exact decompression and enforces a 400,000-byte limit. See the [full build and test guide](docs/build-and-usage.md).
+Only `StarLibrary.exe` is needed for distribution. The current x64 release is about 196 KB with UPX compression and requires only Windows system DLLs. The build verifies exact decompression and enforces a 400,000-byte limit. See the [full build and test guide](docs/build-and-usage.md).
 
 ## Feedback and support
 

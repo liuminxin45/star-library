@@ -5,6 +5,47 @@
 #include <objbase.h>
 #include <wincrypt.h>
 
+static void cleanup_test_dir_rec(const wchar_t *full) {
+    wchar_t *pattern = mem_alloc(32768u * sizeof(wchar_t));
+    wchar_t *child = mem_alloc(32768u * sizeof(wchar_t));
+    if (!pattern || !child) {
+        mem_free(pattern);
+        mem_free(child);
+        return;
+    }
+    if (_snwprintf_s(pattern, 32768, _TRUNCATE, L"%s\\*", full) >= 0) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pattern, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+                    continue;
+                if (_snwprintf_s(child, 32768, _TRUNCATE, L"%s\\%s", full, fd.cFileName) >= 0) {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                        cleanup_test_dir_rec(child);
+                    else
+                        DeleteFileW(child);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    mem_free(pattern);
+    mem_free(child);
+    RemoveDirectoryW(full);
+}
+static void cleanup_test_dir(const wchar_t *rel_dir) {
+    wchar_t *root_dir = mem_alloc(32768u * sizeof(wchar_t));
+    wchar_t *full = mem_alloc(32768u * sizeof(wchar_t));
+    if (root_dir && full && GetFullPathNameW(L"artifacts", 32768, root_dir, NULL) &&
+        GetFullPathNameW(rel_dir, 32768, full, NULL)) {
+        size_t root_len = wcslen(root_dir);
+        if (!_wcsnicmp(full, root_dir, root_len) && full[root_len] == L'\\')
+            cleanup_test_dir_rec(full);
+    }
+    mem_free(root_dir);
+    mem_free(full);
+}
 static int failures, checks, requests, mode;
 static LONG summary_fixture_calls;
 static LONG classification_fixture_calls;
@@ -13,7 +54,7 @@ static LONG readme_seen;
 static int star_reads, star_writes;
 static LONG parallel_live, parallel_peak, parallel_started, private_seen;
 static unsigned budget_calls, budget_max_items, budget_seen[5];
-static bool expect_topic_ai;
+static bool expect_topic_ai, expect_completion_tokens;
 static unsigned parallel_limit;
 static HANDLE parallel_barrier;
 static uint64_t parallel_failed_id;
@@ -196,6 +237,9 @@ static bool fixture(const Request *req, Response *res, HANDLE cancel) {
             res->body = str_copy("\xe4\xb8");
         else if (readme_case == 7)
             res->body = str_copy(" \n\t");
+        else if (readme_case == 15)
+            res->body = str_copy("\xef\xbb\xbf# Title\n![Build Status](https://example.com/badge.png)\n"
+                                 "Code: if (a < b) keep_after_angle_bracket tool.\n");
         else if (readme_case == 8) {
             res->body = mem_alloc(65537);
             memset(res->body, 'x', 65536);
@@ -363,6 +407,11 @@ static bool fixture(const Request *req, Response *res, HANDLE cancel) {
             error_set(res->error, sizeof(res->error), "repository no longer visible");
             return false;
         }
+        if (mode == 5 && strstr(req->url, "ibireme/yyjson")) {
+            res->status = 301;
+            error_set(res->error, sizeof(res->error), "moved permanently");
+            return false;
+        }
         const char *names[] = {"yftx888/Pulse", "ibireme/yyjson", "microsoft/terminal", "git/git",
                                "microsoft/PowerToys"};
         for (int k = 0; k < 5; k++) {
@@ -437,7 +486,9 @@ static bool fixture(const Request *req, Response *res, HANDLE cancel) {
             buf_add(
                 &b,
                 ",{\"id\":9995,\"full_name\":\"example/Major-project-list\",\"description\":\"programming "
-                "exercises\",\"stargazers_count\":999999}");
+                "exercises\",\"stargazers_count\":999999}"
+                ",{\"id\":9994,\"full_name\":\"example/whitespace-desc\",\"description\":\" \\t\\n\","
+                "\"topics\":[],\"stargazers_count\":500}");
             if (route)
                 buf_add(&b, ",{\"id\":10000,\"full_name\":\"example/duplicate\",\"description\":\"Windows "
                             "utility\"}");
@@ -461,8 +512,11 @@ static bool fixture(const Request *req, Response *res, HANDLE cancel) {
     if (!strcmp(req->url, "https://model.example/v1/chat/completions")) {
         yyjson_doc *d = yyjson_read(req->body, strlen(req->body), 0);
         CHECK(d != NULL);
-        if (d)
+        if (d) {
+            if (expect_completion_tokens)
+                CHECK(yyjson_obj_get(yyjson_doc_get_root(d), "max_completion_tokens") != NULL);
             yyjson_doc_free(d);
+        }
         const char *answer =
             strstr(req->body, "1001")
                 ? profile_json
@@ -680,7 +734,7 @@ static void check_unchanged(Library *l, const char *before) {
     size_t n;
     char *after = library_json(l, &n);
     CHECK(after && !strcmp(before, after));
-    mem_free(after);
+    free(after);
 }
 static void test_discovery(Library *base) {
     Library l = {0}, curated = {0};
@@ -723,7 +777,7 @@ static void test_discovery(Library *base) {
     Library legacy = {0};
     CHECK(library_parse(&legacy, legacy_json, len, error));
     CHECK(find_candidate(&legacy, 8001) && !*jstr(find_candidate(&legacy, 8001), "hook"));
-    mem_free(legacy_json);
+    free(legacy_json);
     library_free(&legacy);
     Job job;
     mode = DISC_BALANCED;
@@ -739,7 +793,7 @@ static void test_discovery(Library *base) {
         CHECK(!strcmp(jstr(yyjson_mut_arr_get(arr, k), "discovery_lane"), expected[k]));
     CHECK(!find_candidate(&job.library, 1001) && !find_candidate(&job.library, 9998) &&
           !find_candidate(&job.library, 9997) && !find_candidate(&job.library, 9996) &&
-          !find_candidate(&job.library, 9995));
+          !find_candidate(&job.library, 9995) && !find_candidate(&job.library, 9994));
     CHECK(!strcmp(jstr(find_repo(&job.library, 1001), "note"), jstr(find_repo(base, 1001), "note")));
     CHECK(library_validate(&job.library, error));
     CHECK(library_clone(&curated, &job.library));
@@ -748,7 +802,7 @@ static void test_discovery(Library *base) {
     Library restored = {0};
     CHECK(library_parse(&restored, curated_json, len, error));
     CHECK(*jstr(yyjson_mut_arr_get(jget(root(&restored), "discoveries"), 0), "ai_summary"));
-    mem_free(curated_json);
+    free(curated_json);
     library_free(&restored);
 
     for (int auth = 0; auth < 2; auth++) {
@@ -758,7 +812,7 @@ static void test_discovery(Library *base) {
         char *unchanged = library_json(&job.library, &len);
         CHECK(!run_job(&job) && discovery_searches == 0 && discovery_ai == 0);
         check_unchanged(&job.library, unchanged);
-        mem_free(unchanged);
+        free(unchanged);
         drop_job(&job);
     }
     mode = DISC_BALANCED;
@@ -801,7 +855,7 @@ static void test_discovery(Library *base) {
         CHECK(!run_job(&job));
         check_unchanged(&job.library, before);
         CHECK(job.library.revision == curated.revision);
-        mem_free(before);
+        free(before);
         drop_job(&job);
     }
     const int repair_modes[] = {DISC_SHORT_QUERY, DISC_DUP_QUERY, DISC_BAD_QUERY,     DISC_BAD_DIMENSION,
@@ -838,7 +892,7 @@ static void test_discovery(Library *base) {
     char *before = library_json(&job.library, &len);
     CHECK(!run_job(&job) && requests == prior_requests);
     check_unchanged(&job.library, before);
-    mem_free(before);
+    free(before);
     drop_job(&job);
 
     mode = DISC_EMPTY;
@@ -869,7 +923,7 @@ static void test_discovery(Library *base) {
         CHECK(!strcmp(original, after));
         free(original);
         free(after);
-        mem_free(answer);
+        free(answer);
     }
     J *over_pool = yyjson_mut_arr(curated.doc);
     for (int k = 0; k < 5; k++)
@@ -880,11 +934,11 @@ static void test_discovery(Library *base) {
     char *answer = selection_payload(&curated, over_pool, 0);
     CHECK(discovery_accept(&curated, over_pool, answer, error));
     CHECK(yyjson_mut_arr_size(jget(root(&curated), "discoveries")) == 5);
-    mem_free(answer);
+    free(answer);
     before = library_json(&curated, &len);
     CHECK(!discovery_accept(&curated, candidates, "{\"recommendations\":[]}", error));
     check_unchanged(&curated, before);
-    mem_free(before);
+    free(before);
     Buffer truncated = {0};
     buf_add(&truncated, "{\"recommendations\":[{\"id\":");
     buf_num(&truncated, jnum(yyjson_mut_arr_get_first(candidates), "id"));
@@ -1361,6 +1415,7 @@ static void test_avatar_cache(void) {
     CHECK(total <= 20u * 1024u * 1024u);
     CloseHandle(avatar_barrier);
     network_transport = fixture;
+    cleanup_test_dir(dir);
 }
 static Storage item_commit_storage;
 static unsigned item_commits, item_fail_at, item_plans, item_plan_fail_on;
@@ -1477,6 +1532,7 @@ static void test_summary_modes(void) {
         }
         library_free(&restored);
         drop_job(&j);
+        cleanup_test_dir(dir);
     }
     item_plan_fail = item_cancel_after_save = false;
     mode = 0;
@@ -1517,7 +1573,7 @@ static void test_readme_fallback(void) {
     jboolean(&l, r, "private", true);
     network_transport = fixture;
     char error[1024] = {0};
-    for (unsigned scenario = 0; scenario <= 14; scenario++) {
+    for (unsigned scenario = 0; scenario <= 15; scenario++) {
         readme_case = scenario;
         readme_seen = 0;
         unsigned before = readme_calls;
@@ -1525,7 +1581,9 @@ static void test_readme_fallback(void) {
         Job j;
         init_job(&j, &l, JOB_SUMMARY);
         bool ok = run_job(&j);
-        bool success = scenario == 0 || scenario == 1 || scenario == 7 || scenario == 8 || scenario == 13;
+        bool success =
+            scenario == 0 || scenario == 1 || scenario == 7 || scenario == 8 || scenario == 13 ||
+            scenario == 15;
         CHECK(ok == success && readme_calls == before + 1);
         J *repo = find_repo(&j.library, 1001);
         CHECK(j.completed == (success ? 1u : 0u));
@@ -1536,6 +1594,11 @@ static void test_readme_fallback(void) {
             CHECK(j.insufficient == (scenario == 0 || scenario == 7 || scenario == 13 ? 1u : 0u));
             if (scenario == 1)
                 CHECK(readme_seen && !strstr(jstr(repo, "readme_excerpt"), "https://"));
+            if (scenario == 15) {
+                const char *ex = jstr(repo, "readme_excerpt");
+                CHECK(strstr(ex, "keep_after_angle_bracket") != NULL && !strstr(ex, "badge.png") &&
+                      !strstr(ex, "https://"));
+            }
             if (scenario == 1) {
                 jtext(&j.library, repo, "pushed_at", "new code push, unchanged README");
                 CHECK(summary_current(repo) && !readme_current(repo));
@@ -1614,6 +1677,7 @@ static void test_readme_fallback(void) {
         }
         library_free(&restored);
         drop_job(&j);
+        cleanup_test_dir(dir);
     }
     DestroyWindow(fake);
     UnregisterClassW(klass.lpszClassName, klass.hInstance);
@@ -1673,7 +1737,7 @@ static void test_profile_resume(void) {
         check_unchanged(&j.library, original);
         free(input);
     }
-    mem_free(original);
+    free(original);
     J *r = find_repo(&j.library, 1001);
     jtext(&j.library, r, "ai_summary", "unrelated");
     jnumber(&j.library, r, "stars", 999);
@@ -1736,6 +1800,7 @@ static void test_profile_resume(void) {
         MSG message;
         while (PeekMessageW(&message, fake, WM_PROGRESS, WM_PROGRESS, PM_REMOVE))
             DispatchMessageW(&message);
+        cleanup_test_dir(dir);
     }
     DestroyWindow(fake);
     UnregisterClassW(klass.lpszClassName, klass.hInstance);
@@ -1911,6 +1976,10 @@ static void test_endpoints_and_partial_results(void) {
                             "http://localhost:8080",
                             "https://model.example/v2",
                             "https://model.example/openai?api-version=2026-01-01",
+                            "http://[::1]:8080",
+                            "http://LOCALHOST:8080/v1",
+                            "https://model.example/v1beta",
+                            "https://v2",
                             "",
                             "  "};
     const char *outputs[] = {"https://model.example/v1/chat/completions",
@@ -1924,6 +1993,10 @@ static void test_endpoints_and_partial_results(void) {
                              "http://localhost:8080/v1/chat/completions",
                              "https://model.example/v2/chat/completions",
                              "https://model.example/openai/v1/chat/completions?api-version=2026-01-01",
+                             "http://[::1]:8080/v1/chat/completions",
+                             "http://LOCALHOST:8080/v1/chat/completions",
+                             "https://model.example/v1beta/chat/completions",
+                             "https://v2/v1/chat/completions",
                              "",
                              ""};
     char e[1024] = {0};
@@ -1967,6 +2040,15 @@ static void test_endpoints_and_partial_results(void) {
         " { \"summaries\" : [ {\"id\":1002,\"summary\":\"读写 JSON 的开发库。\",\"status\":\"ready\"},"
         "{\"id\":1003,\"summary\":\"unfinished");
     CHECK(yyjson_mut_arr_size(accepted) == 1 && jnum(yyjson_mut_arr_get_first(accepted), "id") == 1002);
+    accepted = summary_results(
+        &l, batch,
+        "{\"meta\":{\"note\":\"escaped \\\"quote\\\"\"}, \"items\":[{\"id\":1002,\"s\":\"读写 JSON "
+        "的开发库。\"},{\"id\":1003");
+    CHECK(yyjson_mut_arr_size(accepted) == 1 && jnum(yyjson_mut_arr_get_first(accepted), "id") == 1002);
+    Request bad_token = {L"GET", "https://api.github.com/user", "bad\r\ntoken", NULL, true};
+    Response bad_res = {0};
+    CHECK(!http_request(&bad_token, &bad_res, NULL));
+    response_free(&bad_res);
     jtext(&l, find_repo(&l, 1002), "description", "source changed");
     CHECK(!summary_apply(&l, yyjson_mut_arr_get(batch, 1), yyjson_mut_arr_get_first(accepted)));
     J *settings = jget(root(&l), "settings");
@@ -2044,6 +2126,7 @@ static void test_endpoints_and_partial_results(void) {
         MSG message;
         while (PeekMessageW(&message, fake, WM_PROGRESS, WM_PROGRESS, PM_REMOVE))
             DispatchMessageW(&message);
+        cleanup_test_dir(dir);
     }
     DestroyWindow(fake);
     UnregisterClassW(klass.lpszClassName, klass.hInstance);
@@ -2104,6 +2187,8 @@ static void test_storage_migration(void) {
     library_free(&empty);
     library_free(&full);
     mem_free(stores);
+    swprintf_s(local, 512, L"artifacts\\migration-%lu", GetCurrentProcessId());
+    cleanup_test_dir(local);
 }
 static void test_storage_restart(void) {
     Library written = {0}, loaded = {0};
@@ -2163,6 +2248,145 @@ static void test_storage_restart(void) {
     CHECK(!storage_load(&storage, &loaded, error) && find_repo(&loaded, 1001));
     library_free(&loaded);
     library_free(&written);
+    cleanup_test_dir(dir);
+}
+static void test_regressions(void) {
+    char error[1024] = {0};
+    /* 1. Large library (2000 repos + 2000 classifications) validation must stay fast (<2000 ms). */
+    Library big = {0};
+    CHECK(library_new(&big));
+    J *repos = jget(root(&big), "repos");
+    J *classes = yyjson_mut_arr(big.doc);
+    for (unsigned k = 0; k < 2000; k++) {
+        J *r = yyjson_mut_obj(big.doc);
+        jnumber(&big, r, "id", 50000 + k);
+        char name[64];
+        sprintf_s(name, sizeof(name), "owner/repo-%u", k);
+        jtext(&big, r, "full_name", name);
+        jtext(&big, r, "description", "Developer utility");
+        jboolean(&big, r, "active", true);
+        jset(&big, r, "tags", yyjson_mut_arr(big.doc));
+        jset(&big, r, "topics", yyjson_mut_arr(big.doc));
+        yyjson_mut_arr_append(repos, r);
+        J *rec = yyjson_mut_obj(big.doc), *axes = yyjson_mut_arr(big.doc), *axis = yyjson_mut_obj(big.doc);
+        jnumber(&big, rec, "id", 50000 + k);
+        jboolean(&big, rec, "sufficient", true);
+        jnumber(&big, axis, "dimension", k % 6);
+        jtext(&big, axis, "reason", "工具用途依据。");
+        yyjson_mut_arr_append(axes, axis);
+        jset(&big, rec, "axes", axes);
+        yyjson_mut_arr_append(classes, rec);
+    }
+    J *prof = yyjson_mut_obj(big.doc);
+    jtext(&big, prof, "summary", "大量工具收藏。");
+    jset(&big, prof, "interests", yyjson_mut_arr(big.doc));
+    jset(&big, prof, "preferences", yyjson_mut_arr(big.doc));
+    jset(&big, prof, "classifications", classes);
+    jtext(&big, prof, "source_stamp", "0000000000000000");
+    jnumber(&big, prof, "source_version", 2);
+    J *narr = yyjson_mut_arr(big.doc);
+    for (int k = 0; k < 2; k++) {
+        J *seg = yyjson_mut_obj(big.doc), *ev = yyjson_mut_arr(big.doc);
+        jtext(&big, seg, "text", k ? "另一段温和观察。" : "你似乎偏好实用工具。");
+        yyjson_mut_arr_append(ev, yyjson_mut_uint(big.doc, 50000 + k));
+        jset(&big, seg, "evidence", ev);
+        yyjson_mut_arr_append(narr, seg);
+    }
+    jset(&big, prof, "narrative", narr);
+    jset(&big, root(&big), "profile", prof);
+    ULONGLONG t0 = GetTickCount64();
+    CHECK(library_validate(&big, error));
+    ULONGLONG elapsed = GetTickCount64() - t0;
+    CHECK(elapsed < 2000);
+    /* 2. Malformed feedback non-string topic rejected by validate & safe in weight/practical. */
+    J *bad_fb = yyjson_mut_obj(big.doc), *fb_repo = yyjson_mut_obj(big.doc),
+      *bad_topics = yyjson_mut_arr(big.doc);
+    yyjson_mut_arr_append(bad_topics, yyjson_mut_uint(big.doc, 42));
+    jset(&big, fb_repo, "topics", bad_topics);
+    jnumber(&big, bad_fb, "id", 999999);
+    jtext(&big, bad_fb, "state", "ignored");
+    jset(&big, bad_fb, "repo", fb_repo);
+    yyjson_mut_arr_append(jget(root(&big), "feedback"), bad_fb);
+    CHECK(!library_validate(&big, error));
+    CHECK(discovery_weight(&big, yyjson_mut_arr_get_first(repos)) == 0);
+    CHECK(discovery_practical(fb_repo));
+    library_free(&big);
+
+    /* 3. error_set / error_fmt clamp long Chinese text at valid UTF-8 boundaries without abort. */
+    char long_zh[2048];
+    for (int k = 0; k < 500; k++)
+        memcpy(long_zh + k * 3, "中", 3);
+    long_zh[1500] = 0;
+    char out[128];
+    error_set(out, sizeof(out), long_zh);
+    wchar_t *w1 = wide(out);
+    CHECK(w1 != NULL && strlen(out) < sizeof(out));
+    mem_free(w1);
+    error_fmt(out, sizeof(out), "前缀 %s", long_zh);
+    wchar_t *w2 = wide(out);
+    CHECK(w2 != NULL && strlen(out) < sizeof(out));
+    mem_free(w2);
+
+    /* 4. text_mentions_repo avoids false positives on short Chinese repo names. */
+    Library ml = {0};
+    CHECK(library_new(&ml));
+    J *zh_repo = yyjson_mut_obj(ml.doc);
+    jtext(&ml, zh_repo, "full_name", "user/工具");
+    CHECK(!text_mentions_repo("这些工具让人想到日常效率。", zh_repo));
+    CHECK(text_mentions_repo("提到 user/工具 时应拦截。", zh_repo));
+    library_free(&ml);
+
+    /* 5. sync_stars skips confirmed_unstarred repos and tolerates 301 on missing active repo. */
+    Library sl = {0};
+    CHECK(library_new(&sl));
+    library_demo(&sl);
+    J *unstarred = find_repo(&sl, 1003);
+    jboolean(&sl, unstarred, "active", false);
+    jtext(&sl, unstarred, "visibility_status", "confirmed_unstarred");
+    jboolean(&sl, find_repo(&sl, 1004), "active", false);
+    jtext(&sl, find_repo(&sl, 1004), "visibility_status", "confirmed_unstarred");
+    jboolean(&sl, find_repo(&sl, 1005), "active", false);
+    jtext(&sl, find_repo(&sl, 1005), "visibility_status", "confirmed_unstarred");
+    network_transport = fixture;
+    mode = 5;
+    int req_before = requests;
+    Job sj;
+    init_job(&sj, &sl, JOB_SYNC);
+    CHECK(run_job(&sj));
+    /* /user (1) + /user/starred (1) + 1002 GET /repos/... returning 301 (1) = 3 requests; 1003..1005 skipped! */
+    CHECK(requests - req_before == 3);
+    CHECK(!strcmp(jstr(find_repo(&sj.library, 1002), "visibility_status"), "unverified"));
+    CHECK(!strcmp(jstr(find_repo(&sj.library, 1003), "visibility_status"), "confirmed_unstarred"));
+    drop_job(&sj);
+    library_free(&sl);
+    mode = 0;
+
+    /* 6. discover() reuses saved ai_budget.parameter == 1 (max_completion_tokens). */
+    Library dl = {0};
+    CHECK(library_new(&dl));
+    library_demo(&dl);
+    J *dset = jget(root(&dl), "settings");
+    jtext(&dl, dset, "ai_url", "https://model.example");
+    jtext(&dl, dset, "ai_model", "fixture");
+    jnumber(&dl, dset, "ai_concurrency", 1);
+    network_transport = fixture;
+    mode = 63;
+    Job sj2;
+    init_job(&sj2, &dl, JOB_SUMMARY);
+    CHECK(run_job(&sj2));
+    Job pj2;
+    init_job(&pj2, &sj2.library, JOB_PROFILE);
+    mode = 0;
+    CHECK(run_job(&pj2));
+    Job dj2;
+    init_job(&dj2, &pj2.library, JOB_DISCOVER);
+    expect_completion_tokens = true;
+    CHECK(run_job(&dj2));
+    expect_completion_tokens = false;
+    drop_job(&dj2);
+    drop_job(&pj2);
+    drop_job(&sj2);
+    library_free(&dl);
 }
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--live")) {
@@ -2193,6 +2417,7 @@ int main(int argc, char **argv) {
     test_readme_fallback();
     test_storage_restart();
     test_storage_migration();
+    test_regressions();
     Library l = {0}, copy = {0};
     char error[1024] = {0};
     CHECK(library_new(&l));
@@ -2368,15 +2593,15 @@ int main(int argc, char **argv) {
     storage_keys_load(&second);
     CHECK(second.github_key && !strcmp(second.github_key, "secret-test-token"));
     CHECK(second.ai_key && !strcmp(second.ai_key, "secret-test-model-key"));
-    CHECK(storage_commit(&st, &l, &l, "", st.ai_key, error));
+    CHECK(storage_commit(&st, &l, "", st.ai_key, error));
     CHECK(!*st.github_key && !strcmp(st.ai_key, "secret-test-model-key"));
-    CHECK(storage_commit(&st, &l, &l, "replacement-token", st.ai_key, error));
+    CHECK(storage_commit(&st, &l, "replacement-token", st.ai_key, error));
     wchar_t locked_path[32768];
     storage_path(&st, L"library.json", locked_path);
     HANDLE commit_lock =
         CreateFileW(locked_path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(commit_lock != INVALID_HANDLE_VALUE);
-    CHECK(!storage_commit(&st, &l, &l, "must-not-persist", "must-not-persist-ai", error));
+    CHECK(!storage_commit(&st, &l, "must-not-persist", "must-not-persist-ai", error));
     CHECK(!strcmp(st.github_key, "replacement-token") && !strcmp(st.ai_key, "secret-test-model-key"));
     if (commit_lock != INVALID_HANDLE_VALUE)
         CloseHandle(commit_lock);
@@ -2390,7 +2615,7 @@ int main(int argc, char **argv) {
     storage_path(&st, L"credentials.bin", locked_path);
     commit_lock = CreateFileW(locked_path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(commit_lock != INVALID_HANDLE_VALUE);
-    CHECK(!storage_commit(&st, &l, &l, "denied-token", st.ai_key, error));
+    CHECK(!storage_commit(&st, &l, "denied-token", st.ai_key, error));
     CHECK(!strcmp(st.github_key, "replacement-token"));
     if (commit_lock != INVALID_HANDLE_VALUE)
         CloseHandle(commit_lock);
@@ -2417,6 +2642,7 @@ int main(int argc, char **argv) {
     library_free(&after_failed_save);
     library_free(&copy);
     library_free(&l);
+    cleanup_test_dir(dir);
     printf("%d checks, %d failures; deterministic network fixtures; no real Star writes.\n", checks,
            failures);
     return failures ? 1 : 0;

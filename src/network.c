@@ -5,6 +5,11 @@
 #include <stdio.h>
 #include <limits.h>
 
+static bool is_loopback_host(const wchar_t *host, size_t len) {
+    return (len == 9 && !wcsncmp(host, L"127.0.0.1", 9)) ||
+           (len == 9 && !_wcsnicmp(host, L"localhost", 9)) ||
+           (len == 5 && !wcsncmp(host, L"[::1]", 5)) || (len == 3 && !wcsncmp(host, L"::1", 3));
+}
 Transport network_transport = http_request;
 /* Normalize locally, including old saved base URLs. Never probe a provider. */
 char *ai_endpoint(const char *input, char *error) {
@@ -33,9 +38,7 @@ char *ai_endpoint(const char *input, char *error) {
     u.dwHostNameLength = u.dwUserNameLength = u.dwPasswordLength = (DWORD)-1;
     bool valid = url && WinHttpCrackUrl(url, 0, 0, &u) && u.dwHostNameLength && !u.dwUserNameLength &&
                  !u.dwPasswordLength;
-    bool local = valid && ((u.dwHostNameLength == 9 && !wcsncmp(u.lpszHostName, L"127.0.0.1", 9)) ||
-                           (u.dwHostNameLength == 9 && !_wcsnicmp(u.lpszHostName, L"localhost", 9)) ||
-                           (u.dwHostNameLength == 3 && !wcsncmp(u.lpszHostName, L"::1", 3)));
+    bool local = valid && is_loopback_host(u.lpszHostName, u.dwHostNameLength);
     valid = valid && (u.nScheme == INTERNET_SCHEME_HTTPS || (u.nScheme == INTERNET_SCHEME_HTTP && local));
     mem_free(url);
     if (!valid) {
@@ -47,20 +50,25 @@ char *ai_endpoint(const char *input, char *error) {
     while (tail > clean && tail[-1] == '/')
         tail--;
     size_t base = (size_t)(tail - clean);
+    const char *scheme_sep = strstr(clean, "://");
+    const char *path_start = scheme_sep ? strchr(scheme_sep + 3, '/') : NULL;
+    if (!path_start || path_start > tail)
+        path_start = tail;
     const char *suffix = "/v1/chat/completions";
-    if (base >= 17 && !memcmp(tail - 17, "/chat/completions", 17))
+    if (base >= 17 && (size_t)(tail - path_start) >= 17 && !memcmp(tail - 17, "/chat/completions", 17))
         suffix = "";
-    else if (base >= 5 && !memcmp(tail - 5, "/chat", 5))
+    else if (base >= 5 && (size_t)(tail - path_start) >= 5 && !memcmp(tail - 5, "/chat", 5))
         suffix = "/completions";
     else {
         const char *part = tail;
-        while (part > clean && part[-1] != '/')
+        while (part > path_start && part[-1] != '/')
             part--;
-        if (part < tail && *part == 'v' && part + 1 < tail) {
+        if (part > path_start && *part == 'v' && part + 1 < tail && part[1] >= '0' && part[1] <= '9') {
             const char *digit = part + 1;
             while (digit < tail && *digit >= '0' && *digit <= '9')
                 digit++;
-            if (digit == tail)
+            if (digit == tail || (tail - digit == 4 && !_strnicmp(digit, "beta", 4)) ||
+                (tail - digit == 5 && !_strnicmp(digit, "alpha", 5)))
                 suffix = "/chat/completions";
         }
     }
@@ -77,6 +85,35 @@ invalid:
     error_set(error, 1024, "接口地址无效。请使用 HTTPS 地址；本机服务可使用 HTTP。");
     return NULL;
 }
+static CRITICAL_SECTION http_lock;
+static INIT_ONCE http_once = INIT_ONCE_STATIC_INIT;
+static HINTERNET http_session;
+static BOOL CALLBACK http_init_lock(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    InitializeCriticalSection(&http_lock);
+    return TRUE;
+}
+static HINTERNET shared_session(void) {
+    InitOnceExecuteOnce(&http_once, http_init_lock, NULL, NULL);
+    EnterCriticalSection(&http_lock);
+    if (!http_session)
+        http_session = WinHttpOpen(L"StarLibrary/" APP_VERSION_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET s = http_session;
+    LeaveCriticalSection(&http_lock);
+    return s;
+}
+void http_cleanup(void) {
+    InitOnceExecuteOnce(&http_once, http_init_lock, NULL, NULL);
+    EnterCriticalSection(&http_lock);
+    if (http_session) {
+        WinHttpCloseHandle(http_session);
+        http_session = NULL;
+    }
+    LeaveCriticalSection(&http_lock);
+}
 typedef struct {
     PVOID volatile request;
 } AbortRequest;
@@ -91,8 +128,11 @@ static bool cancelled(HANDLE h) {
     return h && WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
 }
 static bool contains_ci(const char *text, const char *part) {
+    size_t plen = strlen(part);
+    if (!plen)
+        return false;
     for (; *text; text++)
-        if (!_strnicmp(text, part, strlen(part)))
+        if (!_strnicmp(text, part, plen))
             return true;
     return false;
 }
@@ -105,9 +145,17 @@ void response_free(Response *r) {
     memset(r, 0, sizeof(*r));
 }
 bool http_request(const Request *req, Response *res, HANDLE cancel) {
+    memset(res, 0, sizeof(*res));
     if (req->github && (!req->token || !*req->token)) {
         error_set(res->error, sizeof(res->error), "请先连接 GitHub。");
         return false;
+    }
+    if (req->token) {
+        for (const unsigned char *p = (const unsigned char *)req->token; *p; p++)
+            if (*p < 0x20 || *p == 0x7f) {
+                error_set(res->error, sizeof(res->error), "Token 包含无效控制字符，请重新填写。");
+                return false;
+            }
     }
     wchar_t *url = wide(req->url), host[512], path[8192], extra[8192];
     URL_COMPONENTS u = {0};
@@ -117,7 +165,6 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
     HANDLE cancel_wait = NULL;
     AbortRequest abort = {0};
     DWORD status = 0, n = sizeof(status), got, avail, error = 0;
-    memset(res, 0, sizeof(*res));
     u.dwStructSize = sizeof(u);
     u.lpszHostName = host;
     u.dwHostNameLength = 512;
@@ -132,8 +179,7 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
         goto done;
     }
     if (u.nScheme != INTERNET_SCHEME_HTTPS &&
-        !(u.nScheme == INTERNET_SCHEME_HTTP &&
-          (!wcscmp(host, L"127.0.0.1") || !wcscmp(host, L"localhost") || !wcscmp(host, L"::1")))) {
+        !(u.nScheme == INTERNET_SCHEME_HTTP && is_loopback_host(host, wcslen(host)))) {
         error_set(res->error, sizeof(res->error), "远程 API 必须使用 HTTPS；HTTP 仅允许本机模型服务。");
         goto done;
     }
@@ -147,13 +193,9 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
         goto done;
     }
     wcscat_s(path, 8192, extra);
-    session =
-        WinHttpOpen(L"StarLibrary/"
-                    L"0.0.1",
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    session = shared_session();
     if (!session)
         goto system_error;
-    WinHttpSetTimeouts(session, 10000, 10000, 20000, req->github ? 30000 : 90000);
     connection = WinHttpConnect(session, host, u.nPort, 0);
     if (!connection)
         goto system_error;
@@ -162,6 +204,7 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
                                  u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!request)
         goto system_error;
+    WinHttpSetTimeouts(request, 10000, 10000, 20000, req->github ? 30000 : 90000);
     abort.request = request;
     if (cancel && !RegisterWaitForSingleObject(&cancel_wait, cancel, abort_request, &abort, INFINITE,
                                                WT_EXECUTEONLYONCE))
@@ -184,9 +227,11 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
         buf_add(&auth, "Authorization: Bearer ");
         buf_add(&auth, req->token);
         buf_add(&auth, "\r\n");
-        wchar_t *header = wide(auth.data);
-        if (!header)
+        wchar_t *header = auth.failed ? NULL : wide(auth.data);
+        if (!header) {
+            error_set(res->error, sizeof(res->error), "鉴权信息编码失败，请检查 Token 字符。");
             goto done;
+        }
         WinHttpAddRequestHeaders(request, header, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
         SecureZeroMemory(header, wcslen(header) * sizeof(wchar_t));
         mem_free(header);
@@ -226,8 +271,10 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
         if (!got)
             break;
         buf_addn(&data, block, got);
-        if (data.failed)
-            goto system_error;
+        if (data.failed) {
+            error_set(res->error, sizeof(res->error), "内存不足或响应超出限制。");
+            goto done;
+        }
     }
     if (!data.data)
         buf_add(&data, "");
@@ -245,7 +292,7 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
         DWORD count = sizeof(reset);
         if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, L"Retry-After", reset, &count, NULL)) {
             char *s = utf8(reset);
-            sprintf_s(res->error, sizeof(res->error), "请求受限 (HTTP %lu)，Retry-After: %s 秒。请稍后重试。",
+            error_fmt(res->error, sizeof(res->error), "请求受限 (HTTP %lu)，Retry-After: %s 秒。请稍后重试。",
                       status, s ? s : "未知");
             mem_free(s);
         } else
@@ -254,14 +301,14 @@ bool http_request(const Request *req, Response *res, HANDLE cancel) {
     } else if (status >= 300 && status < 400)
         error_set(res->error, sizeof(res->error), "API 返回重定向。请在设置中使用最终 API 地址。");
     else
-        sprintf_s(res->error, sizeof(res->error), "服务返回 HTTP %lu。请检查接口地址、模型及账户权限。",
+        error_fmt(res->error, sizeof(res->error), "服务返回 HTTP %lu。请检查接口地址、模型及账户权限。",
                   status);
     goto done;
 system_error:
+    error = GetLastError();
     if (cancelled(cancel))
         goto stopped;
-    error = GetLastError();
-    sprintf_s(res->error, sizeof(res->error),
+    error_fmt(res->error, sizeof(res->error),
               "网络请求失败（Windows %lu）。请检查网络、系统代理、API 地址或超时。", error);
     goto done;
 stopped:
@@ -274,8 +321,6 @@ done:
         WinHttpCloseHandle(request);
     if (connection)
         WinHttpCloseHandle(connection);
-    if (session)
-        WinHttpCloseHandle(session);
     if (auth.data)
         SecureZeroMemory(auth.data, auth.cap);
     buf_drop(&auth);
@@ -349,6 +394,10 @@ static bool repo_name_valid(const char *s) {
     }
     return slashes == 1 && s[0] != '/' && s[n - 1] != '/';
 }
+static void jtext_clamp(Library *l, J *o, const char *k, const char *s, size_t max) {
+    size_t n = utf8_clamp(s, max);
+    jset(l, o, k, yyjson_mut_strncpy(l->doc, s ? s : "", n));
+}
 static J *repo_from_api(Job *j, yyjson_val *v, const char *starred, J *old) {
     Library *l = &j->library;
     uint64_t id = yyjson_get_uint(yyjson_obj_get(v, "id"));
@@ -359,8 +408,8 @@ static J *repo_from_api(Job *j, yyjson_val *v, const char *starred, J *old) {
     r = old ? jclone(l, old) : yyjson_mut_obj(l->doc);
     jnumber(l, r, "id", id);
     jtext(l, r, "full_name", name);
-    jtext(l, r, "description", rstr(v, "description"));
-    jtext(l, r, "language", rstr(v, "language"));
+    jtext_clamp(l, r, "description", rstr(v, "description"), 32000);
+    jtext_clamp(l, r, "language", rstr(v, "language"), 128);
     yyjson_val *owner = yyjson_obj_get(v, "owner");
     if (yyjson_is_obj(owner)) {
         jnumber(l, r, "owner_id", yyjson_get_uint(yyjson_obj_get(owner, "id")));
@@ -372,15 +421,28 @@ static J *repo_from_api(Job *j, yyjson_val *v, const char *starred, J *old) {
         jtext(l, r, "avatar_url", small_avatar);
     }
     jnumber(l, r, "stars", yyjson_get_uint(yyjson_obj_get(v, "stargazers_count")));
-    jtext(l, r, "pushed_at", rstr(v, "pushed_at"));
-    jtext(l, r, "starred_at", starred ? starred : "");
+    jtext_clamp(l, r, "pushed_at", rstr(v, "pushed_at"), 64);
+    jtext_clamp(l, r, "starred_at", starred ? starred : "", 64);
     jboolean(l, r, "archived", yyjson_is_true(yyjson_obj_get(v, "archived")));
     jboolean(l, r, "private", yyjson_is_true(yyjson_obj_get(v, "private")));
     jboolean(l, r, "active", true);
     jtext(l, r, "visibility_status", "visible");
-    yyjson_val *topics = yyjson_obj_get(v, "topics");
-    jset(l, r, "topics",
-         yyjson_is_arr(topics) ? yyjson_val_mut_copy(l->doc, topics) : yyjson_mut_arr(l->doc));
+    yyjson_val *topics = yyjson_obj_get(v, "topics"), *tv;
+    J *clean_topics = yyjson_mut_arr(l->doc);
+    size_t ti, tn;
+    yyjson_arr_foreach(topics, ti, tn, tv) {
+        if (yyjson_mut_arr_size(clean_topics) >= 100)
+            break;
+        if (!yyjson_is_str(tv))
+            continue;
+        const char *ts = yyjson_get_str(tv);
+        size_t raw_len = yyjson_get_len(tv);
+        if (!ts || memchr(ts, 0, raw_len))
+            continue;
+        size_t clamped = utf8_clamp(ts, 512);
+        yyjson_mut_arr_append(clean_topics, yyjson_mut_strncpy(l->doc, ts, clamped));
+    }
+    jset(l, r, "topics", clean_topics);
     if (!old) {
         jset(l, r, "tags", yyjson_mut_arr(l->doc));
         jtext(l, r, "note", "");
@@ -400,7 +462,8 @@ static bool verify_missing(Job *j, J *old, J *copy) {
     Request req = {L"GET", url, j->github_key, NULL, true};
     Response response = {0};
     bool ok = network_transport(&req, &response, j->cancel);
-    if (!ok && response.status == 404) {
+    if (!ok && (response.status == 404 || response.status == 301 || response.status == 302 ||
+                response.status == 307 || response.status == 308)) {
         response_free(&response);
         jtext(&j->library, copy, "visibility_status", "unverified");
         return true;
@@ -435,6 +498,33 @@ static bool verify_missing(Job *j, J *old, J *copy) {
     response_free(&response);
     return ok;
 }
+typedef struct {
+    uint64_t id;
+    J *repo;
+} SyncEntry;
+static int sync_entry_cmp(const void *a, const void *b) {
+    uint64_t x = ((const SyncEntry *)a)->id, y = ((const SyncEntry *)b)->id;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static bool id_set_has(const uint64_t *set, size_t mask, uint64_t id) {
+    if (!set || !id)
+        return false;
+    size_t pos = (size_t)((id * UINT64_C(11400714819323198485)) >> 47) & mask;
+    while (set[pos]) {
+        if (set[pos] == id)
+            return true;
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+static void id_set_put(uint64_t *set, size_t mask, uint64_t id) {
+    if (!set || !id)
+        return;
+    size_t pos = (size_t)((id * UINT64_C(11400714819323198485)) >> 47) & mask;
+    while (set[pos] && set[pos] != id)
+        pos = (pos + 1) & mask;
+    set[pos] = id;
+}
 static bool sync_stars(Job *j) {
     Library *l = &j->library;
     J *settings = jget(root(l), "settings"), *arr = yyjson_mut_arr(l->doc);
@@ -454,6 +544,24 @@ static bool sync_stars(Job *j) {
         error_set(j->error, sizeof(j->error), "当前收藏库属于另一账号。请先导出备份，再使用新的数据目录。");
         return false;
     }
+    J *old_repos = jget(root(l), "repos");
+    size_t old_count = yyjson_mut_arr_size(old_repos);
+    SyncEntry *old_idx = mem_alloc((old_count ? old_count : 1) * sizeof(*old_idx));
+    size_t set_mask = 131071u;
+    uint64_t *seen_ids = mem_alloc((set_mask + 1) * sizeof(*seen_ids));
+    if (!old_idx || !seen_ids) {
+        mem_free(old_idx);
+        mem_free(seen_ids);
+        error_set(j->error, sizeof(j->error), "内存不足。");
+        return false;
+    }
+    yyjson_mut_arr_foreach(old_repos, i, n, v) {
+        old_idx[i].id = jnum(v, "id");
+        old_idx[i].repo = v;
+    }
+    if (old_count > 1)
+        qsort(old_idx, old_count, sizeof(*old_idx), sync_entry_cmp);
+    bool sync_ok = false;
     for (unsigned page = 1; page <= 501; page++) {
         char message[128];
         sprintf_s(message, sizeof(message), "正在同步第 %u 页…", page);
@@ -461,13 +569,13 @@ static bool sync_stars(Job *j) {
         sprintf_s(url, sizeof(url), "https://api.github.com/user/starred?per_page=100&page=%u", page);
         yyjson_doc *d = fetch(j, L"GET", url, NULL, true);
         if (!d)
-            return false;
+            goto done;
         yyjson_val *a = yyjson_doc_get_root(d), *item;
         size_t x, count, total;
         if (!yyjson_is_arr(a)) {
             yyjson_doc_free(d);
             error_set(j->error, sizeof(j->error), "GitHub 收藏响应格式异常。");
-            return false;
+            goto done;
         }
         total = yyjson_arr_size(a);
         yyjson_arr_foreach(a, x, count, item) {
@@ -475,55 +583,55 @@ static bool sync_stars(Job *j) {
             if (!repo)
                 repo = item;
             uint64_t id = yyjson_get_uint(yyjson_obj_get(repo, "id"));
-            bool duplicate = false;
-            yyjson_mut_arr_foreach(arr, i, n, v) if (jnum(v, "id") == id) {
-                duplicate = true;
-                break;
-            }
-            if (duplicate)
+            if (id && id_set_has(seen_ids, set_mask, id))
                 continue;
-            J *r = repo_from_api(j, repo, rstr(item, "starred_at"), find_repo(l, id));
+            SyncEntry key = {id, NULL};
+            SyncEntry *found = old_count ? bsearch(&key, old_idx, old_count, sizeof(*old_idx), sync_entry_cmp)
+                                         : NULL;
+            J *r = repo_from_api(j, repo, rstr(item, "starred_at"), found ? found->repo : NULL);
             if (!r) {
                 yyjson_doc_free(d);
                 error_set(j->error, sizeof(j->error), "GitHub 返回了无效仓库数据。");
-                return false;
+                goto done;
             }
-            yyjson_mut_arr_append(arr, r);
-            if (yyjson_mut_arr_size(arr) > MAX_REPOS) {
+            if (yyjson_mut_arr_size(arr) >= MAX_REPOS) {
                 yyjson_doc_free(d);
                 error_set(j->error, sizeof(j->error), "收藏超过本版支持的 50000 个项目。");
-                return false;
+                goto done;
             }
+            id_set_put(seen_ids, set_mask, id);
+            yyjson_mut_arr_append(arr, r);
         }
         yyjson_doc_free(d);
         if (total < 100)
             break;
         if (page == 501) {
             error_set(j->error, sizeof(j->error), "分页超过上限，本轮未更新。");
-            return false;
+            goto done;
         }
     }
-    yyjson_mut_arr_foreach(jget(root(l), "repos"), i, n, v) {
-        size_t x, count;
-        J *q;
-        bool found = false;
-        yyjson_mut_arr_foreach(arr, x, count, q) if (jnum(q, "id") == jnum(v, "id")) {
-            found = true;
-            break;
+    yyjson_mut_arr_foreach(old_repos, i, n, v) {
+        if (id_set_has(seen_ids, set_mask, jnum(v, "id")))
+            continue;
+        J *r = jclone(l, v);
+        if (!r) {
+            error_set(j->error, sizeof(j->error), "内存不足。");
+            goto done;
         }
-        if (!found) {
-            J *r = jclone(l, v);
-            {
-                if (cancelled(j->cancel)) {
-                    error_set(j->error, sizeof(j->error), "任务已取消，原数据未改变。");
-                    return false;
-                }
-                progress(j, "正在核实未返回项目的可见性与 Star 状态…");
-                if (!verify_missing(j, v, r))
-                    return false;
+        if (jbool(v, "active") || strcmp(jstr(v, "visibility_status"), "confirmed_unstarred")) {
+            if (cancelled(j->cancel)) {
+                error_set(j->error, sizeof(j->error), "任务已取消，原数据未改变。");
+                goto done;
             }
-            yyjson_mut_arr_append(arr, r);
+            progress(j, "正在核实未返回项目的可见性与 Star 状态…");
+            if (!verify_missing(j, v, r))
+                goto done;
         }
+        if (yyjson_mut_arr_size(arr) >= MAX_REPOS) {
+            error_set(j->error, sizeof(j->error), "收藏超过本版支持的 50000 个项目。");
+            goto done;
+        }
+        yyjson_mut_arr_append(arr, r);
     }
     jset(l, root(l), "repos", arr);
     jtext(l, root(l), "account", account);
@@ -531,25 +639,25 @@ static bool sync_stars(Job *j) {
     utc_now(now);
     jtext(l, root(l), "synced_at", now);
     library_touch(l);
-    return true;
+    sync_ok = true;
+done:
+    mem_free(seen_ids);
+    mem_free(old_idx);
+    return sync_ok;
 }
 static void append_data_string(Buffer *b, const char *s, size_t max) {
-    size_t n = strlen(s);
-    if (n > max)
-        n = max;
-    while (n && ((unsigned char)s[n] & 0xc0) == 0x80)
-        n--;
+    size_t n = utf8_clamp(s, max);
     char *p = mem_alloc(n + 1);
     if (!p) {
         b->failed = true;
         return;
     }
-    memcpy(p, s, n);
+    if (n)
+        memcpy(p, s, n);
     buf_json_string(b, p);
     mem_free(p);
 }
-static bool append_repos(Job *j, Buffer *b, J *a, size_t max) {
-    (void)j;
+static bool append_repos(Buffer *b, J *a, size_t max) {
     size_t i, n, count = 0;
     J *r;
     buf_add(b, "[");
@@ -607,7 +715,17 @@ static char *ai_call_config(Job *j, const char *url, const char *model, const ch
                             const char *input) {
     Buffer b = {0};
     char *result = NULL;
+    j->context_limited = false;
+    j->unsupported_output = false;
     if (!*url || !*model) {
+        error_set(j->error, sizeof(j->error), "请在设置中填写模型接口地址和模型名称。");
+        return NULL;
+    }
+    char *endpoint = ai_endpoint(url, j->error);
+    if (!endpoint)
+        return NULL;
+    if (!*endpoint) {
+        mem_free(endpoint);
         error_set(j->error, sizeof(j->error), "请在设置中填写模型接口地址和模型名称。");
         return NULL;
     }
@@ -617,8 +735,8 @@ static char *ai_call_config(Job *j, const char *url, const char *model, const ch
         buf_add(&b, j->output_parameter ? ",\"max_completion_tokens\":" : ",\"max_tokens\":");
         buf_num(&b, j->output_limit);
     }
-    if (j->output_limit && !_strnicmp(url, "https://api.deepseek.com", 24) &&
-        (!url[24] || url[24] == '/' || url[24] == '?'))
+    if (j->output_limit && !_strnicmp(endpoint, "https://api.deepseek.com", 24) &&
+        (!endpoint[24] || endpoint[24] == '/' || endpoint[24] == '?' || endpoint[24] == ':'))
         buf_add(&b, ",\"thinking\":{\"type\":\"disabled\"}");
     buf_add(&b, ",\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":");
     buf_json_string(&b, instruction);
@@ -626,12 +744,12 @@ static char *ai_call_config(Job *j, const char *url, const char *model, const ch
     buf_json_string(&b, input);
     buf_add(&b, "}]}");
     if (b.failed) {
+        mem_free(endpoint);
         error_set(j->error, sizeof(j->error), "模型请求太大或内存不足。");
         buf_drop(&b);
         return NULL;
     }
-    char *endpoint = ai_endpoint(url, j->error);
-    yyjson_doc *d = endpoint ? fetch(j, L"POST", endpoint, b.data, false) : NULL;
+    yyjson_doc *d = fetch(j, L"POST", endpoint, b.data, false);
     mem_free(endpoint);
     if (d) {
         yyjson_val *r = yyjson_doc_get_root(d), *choices = yyjson_obj_get(r, "choices"),
@@ -649,7 +767,12 @@ static char *ai_call_config(Job *j, const char *url, const char *model, const ch
         if (*text) { /* Accept only a plain JSON response or one enclosing Markdown fence. */
             const char *start = text;
             size_t len = strlen(text);
-            while (len && (*start == ' ' || *start == '\n' || *start == '\r')) {
+            if (len >= 3 && (unsigned char)start[0] == 0xef && (unsigned char)start[1] == 0xbb &&
+                (unsigned char)start[2] == 0xbf) {
+                start += 3;
+                len -= 3;
+            }
+            while (len && (*start == ' ' || *start == '\t' || *start == '\n' || *start == '\r')) {
                 start++;
                 len--;
             }
@@ -658,13 +781,15 @@ static char *ai_call_config(Job *j, const char *url, const char *model, const ch
                 if (nl) {
                     start = nl + 1;
                     len = strlen(start);
-                    const char *end = strstr(start, "```");
+                    const char *end = NULL;
+                    for (const char *scan = start; (scan = strstr(scan, "```")) != NULL; scan += 3)
+                        end = scan;
                     if (end)
                         len = (size_t)(end - start);
                 }
             }
             result = mem_alloc(len + 1);
-            if (result)
+            if (result && len)
                 memcpy(result, start, len);
         } else
             error_set(j->error, sizeof(j->error),
@@ -674,9 +799,17 @@ static char *ai_call_config(Job *j, const char *url, const char *model, const ch
     buf_drop(&b);
     if (!result && j->output_limit && j->unsupported_output && j->output_parameter < 2) {
         j->output_parameter++;
+        j->error[0] = 0;
         return ai_call_config(j, url, model, instruction, input);
     }
     return result;
+}
+static void apply_saved_output_parameter(Job *j) {
+    J *budget_settings = jget(root(&j->library), "settings"), *budget = jget(budget_settings, "ai_budget");
+    if (jnum(budget, "key") ==
+            ai_budget_key(jstr(budget_settings, "ai_url"), jstr(budget_settings, "ai_model")) &&
+        jnum(budget, "parameter") <= 2)
+        j->output_parameter = (unsigned)jnum(budget, "parameter");
 }
 static char *ai_call(Job *j, const char *instruction, const char *input) {
     J *s = jget(root(&j->library), "settings");
@@ -708,24 +841,112 @@ static char *readme_excerpt(const char *raw, size_t size) {
     char *text = mem_alloc(2401);
     if (!text)
         return NULL;
-    size_t used = 0;
+    size_t used = 0, i = 0;
     bool space = false;
-    for (size_t i = 0; i < size && used < 2400;) {
+    if (size >= 3 && (unsigned char)raw[0] == 0xef && (unsigned char)raw[1] == 0xbb &&
+        (unsigned char)raw[2] == 0xbf)
+        i = 3;
+    while (i < size && used < 2400) {
         unsigned char c = (unsigned char)raw[i];
         if (!c) {
             mem_free(text);
             return NULL;
         }
-        if (c == '<') {
-            while (i < size && raw[i++] != '>') {
+        if (c == '<' && i + 1 < size) {
+            unsigned char n = (unsigned char)raw[i + 1];
+            if ((n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || n == '/' || n == '!' || n == '?') {
+                if (i + 4 <= size && !strncmp(raw + i, "<!--", 4)) {
+                    size_t k = i + 4;
+                    while (k + 3 <= size && memcmp(raw + k, "-->", 3)) {
+                        if (!raw[k]) {
+                            mem_free(text);
+                            return NULL;
+                        }
+                        k++;
+                    }
+                    i = k + 3 <= size ? k + 3 : size;
+                    space = used != 0;
+                    continue;
+                }
+                const char *close_tag = NULL;
+                if (i + 7 <= size && !_strnicmp(raw + i, "<script", 7) &&
+                    ((unsigned char)raw[i + 7] <= ' ' || raw[i + 7] == '>' || raw[i + 7] == '/'))
+                    close_tag = "</script>";
+                else if (i + 6 <= size && !_strnicmp(raw + i, "<style", 6) &&
+                         ((unsigned char)raw[i + 6] <= ' ' || raw[i + 6] == '>' || raw[i + 6] == '/'))
+                    close_tag = "</style>";
+                if (close_tag) {
+                    size_t ct_len = strlen(close_tag), k = i + 1;
+                    while (k + ct_len <= size && _strnicmp(raw + k, close_tag, ct_len)) {
+                        if (!raw[k]) {
+                            mem_free(text);
+                            return NULL;
+                        }
+                        k++;
+                    }
+                    i = k + ct_len <= size ? k + ct_len : size;
+                    space = used != 0;
+                    continue;
+                }
+                size_t limit = i + 256 < size ? i + 256 : size, k = i + 1;
+                bool found_end = false;
+                while (k < limit) {
+                    if (!raw[k]) {
+                        mem_free(text);
+                        return NULL;
+                    }
+                    if (raw[k] == '>') {
+                        found_end = true;
+                        break;
+                    }
+                    if (raw[k] == '\n' && k + 1 < limit && (raw[k + 1] == '\n' || raw[k + 1] == '\r'))
+                        break;
+                    k++;
+                }
+                if (found_end) {
+                    i = k + 1;
+                    space = used != 0;
+                    continue;
+                }
             }
             space = used != 0;
+            i++;
             continue;
         }
-        if ((c == '!' && i + 1 < size && raw[i + 1] == '[') ||
-            (i + 7 < size && (!strncmp(raw + i, "https://", 8) || !strncmp(raw + i, "http://", 7)))) {
-            while (i < size && (unsigned char)raw[i] > ' ' && raw[i] != ')')
+        if (c == '!' && i + 1 < size && raw[i + 1] == '[') {
+            size_t limit = i + 256 < size ? i + 256 : size, k = i + 2;
+            while (k < limit && raw[k] != ']' && raw[k] != '\n' && raw[k] != '\r') {
+                if (!raw[k]) {
+                    mem_free(text);
+                    return NULL;
+                }
+                k++;
+            }
+            if (k < limit && raw[k] == ']' && k + 1 < size && raw[k + 1] == '(') {
+                size_t url_limit = k + 512 < size ? k + 512 : size, m = k + 2;
+                while (m < url_limit && raw[m] != ')' && raw[m] != '\n' && raw[m] != '\r') {
+                    if (!raw[m]) {
+                        mem_free(text);
+                        return NULL;
+                    }
+                    m++;
+                }
+                if (m < url_limit && raw[m] == ')') {
+                    i = m + 1;
+                    space = used != 0;
+                    continue;
+                }
+            }
+        }
+        if ((i + 8 <= size && !strncmp(raw + i, "https://", 8)) ||
+            (i + 7 <= size && !strncmp(raw + i, "http://", 7))) {
+            while (i < size && (unsigned char)raw[i] > ' ' && raw[i] != ')') {
+                if (!raw[i]) {
+                    mem_free(text);
+                    return NULL;
+                }
                 i++;
+            }
             if (i < size && raw[i] == ')')
                 i++;
             space = used != 0;
@@ -878,7 +1099,7 @@ static bool summarize(Job *j) {
                 if (connected < 0 && !*j->error)
                     error_set(j->error, sizeof(j->error), "GitHub 账号不匹配，README 未读取。");
             }
-            if (refresh || !readme_current(target)) {
+            if (connected >= 0 && (refresh || !readme_current(target))) {
                 char message[384];
                 sprintf_s(message, sizeof(message), "读取 README：%.300s", jstr(target, "full_name"));
                 progress(j, message);
@@ -933,14 +1154,33 @@ static bool summarize(Job *j) {
     if (ok && yyjson_mut_arr_size(work))
         ok = ai_batches(j, work, 20, summary_instruction, true, NULL);
     j->retry_count = (unsigned)yyjson_mut_arr_size(eligible) - j->completed;
-    if (missing)
-        sprintf_s(j->error, sizeof(j->error), "已保存 %u 项，%u 项未完成。%s", j->completed, j->retry_count,
-                  readme_error);
-    else if (!yyjson_mut_arr_size(eligible))
+    if (missing) {
+        if (!ok && *j->error) {
+            char ai_err[1024];
+            error_set(ai_err, sizeof(ai_err), j->error);
+            error_fmt(j->error, sizeof(j->error), "%s %s", ai_err, readme_error);
+        } else {
+            error_fmt(j->error, sizeof(j->error), "已保存 %u 项，%u 项未完成。%s", j->completed,
+                      j->retry_count, readme_error);
+        }
+    } else if (!yyjson_mut_arr_size(eligible))
         error_set(j->error, sizeof(j->error), "没有待整理项目。");
     return ok && !j->retry_count && yyjson_mut_arr_size(eligible) != 0;
 }
 static void context_text(Library *l, J *o, const char *key, const char *s, size_t max);
+typedef struct {
+    J *rec;
+    J *repo;
+    const char *starred_at;
+    uint64_t id;
+} ProfileCand;
+static int profile_cand_cmp(const void *one, const void *two) {
+    const ProfileCand *a = one, *b = two;
+    int c = strcmp(b->starred_at, a->starred_at);
+    if (c)
+        return c;
+    return a->id < b->id ? -1 : a->id > b->id ? 1 : 0;
+}
 static bool generate_profile(Job *j) {
     Library *l = &j->library;
     J *eligible = yyjson_mut_arr(l->doc), *records = yyjson_mut_arr(l->doc), *r;
@@ -986,37 +1226,71 @@ static bool generate_profile(Job *j) {
     if (count && !ai_batches(j, eligible, 40, classification_instruction, false, records))
         return false;
     size_t record_count = yyjson_mut_arr_size(records);
-    J **ordered = mem_alloc(record_count * sizeof(*ordered));
+    J **ordered = mem_alloc((record_count ? record_count : 1) * sizeof(*ordered));
     if (!ordered) {
         error_set(j->error, sizeof(j->error), "内存不足。");
         return false;
     }
     yyjson_mut_arr_foreach(records, i, n, r) ordered[i] = r;
-    qsort(ordered, record_count, sizeof(*ordered), ai_record_compare);
+    if (record_count > 1)
+        qsort(ordered, record_count, sizeof(*ordered), ai_record_compare);
     records = yyjson_mut_arr(l->doc);
     for (size_t k = 0; k < record_count; k++)
         yyjson_mut_arr_append(records, jclone(l, ordered[k]));
     mem_free(ordered);
     /* The model sees actual assignments and metadata. Ratios are computed by C, never requested from AI. */
+    J *repos_arr = jget(root(l), "repos");
+    size_t repos_count = yyjson_mut_arr_size(repos_arr);
+    SyncEntry *repo_idx = mem_alloc((repos_count ? repos_count : 1) * sizeof(*repo_idx));
+    ProfileCand *cands = mem_alloc((record_count ? record_count : 1) * sizeof(*cands));
+    if (!repo_idx || !cands) {
+        mem_free(repo_idx);
+        mem_free(cands);
+        error_set(j->error, sizeof(j->error), "内存不足。");
+        return false;
+    }
+    yyjson_mut_arr_foreach(repos_arr, i, n, r) {
+        repo_idx[i].id = jnum(r, "id");
+        repo_idx[i].repo = r;
+    }
+    if (repos_count > 1)
+        qsort(repo_idx, repos_count, sizeof(*repo_idx), sync_entry_cmp);
+    size_t cand_count = 0;
+    yyjson_mut_arr_foreach(records, i, n, r) {
+        if (!jbool(r, "sufficient"))
+            continue;
+        uint64_t rid = jnum(r, "id");
+        SyncEntry key = {rid, NULL};
+        SyncEntry *found = repos_count ? bsearch(&key, repo_idx, repos_count, sizeof(*repo_idx), sync_entry_cmp)
+                                       : NULL;
+        if (!found)
+            continue;
+        cands[cand_count].rec = r;
+        cands[cand_count].repo = found->repo;
+        cands[cand_count].starred_at = jstr(found->repo, "starred_at");
+        cands[cand_count].id = rid;
+        cand_count++;
+    }
+    if (cand_count > 1)
+        qsort(cands, cand_count, sizeof(*cands), profile_cand_cmp);
     J *packet = yyjson_mut_obj(l->doc);
     J *representatives = yyjson_mut_arr(l->doc);
     J *sample = yyjson_mut_arr(l->doc);
     unsigned picks[6] = {0};
-    yyjson_mut_arr_foreach(records, i, n, r) {
-        if (!jbool(r, "sufficient"))
-            continue;
+    for (size_t k = 0; k < cand_count; k++) {
+        r = cands[k].rec;
         size_t ai, an;
         J *axis;
         bool picked = false;
         yyjson_mut_arr_foreach(jget(r, "axes"), ai, an, axis) {
             unsigned dim = (unsigned)jnum(axis, "dimension");
-            if (picks[dim] < 2) {
+            if (dim < 6 && picks[dim] < 2) {
                 picks[dim]++;
                 picked = true;
             }
         }
         if (picked || (yyjson_mut_arr_size(sample) < 6 && !yyjson_mut_arr_size(jget(r, "axes")))) {
-            J *representative = jclone(l, find_repo(l, jnum(r, "id")));
+            J *representative = jclone(l, cands[k].repo);
             jtext(l, representative, "ai_summary", "");
             yyjson_mut_arr_append(representatives, representative);
             J *record = jclone(l, r), *detail;
@@ -1026,6 +1300,8 @@ static bool generate_profile(Job *j) {
             yyjson_mut_arr_append(sample, record);
         }
     }
+    mem_free(cands);
+    mem_free(repo_idx);
     unsigned counts[6];
     J *counter = yyjson_mut_obj(l->doc);
     jset(l, counter, "classifications", jclone(l, records));
@@ -1049,7 +1325,7 @@ static bool generate_profile(Job *j) {
         buf_add(&input, assignments ? assignments : "{}");
         free(assignments);
         buf_add(&input, "\n代表项目资料（n名称、d描述、t主题、g标签、l语言）：");
-        if (!ai_pack(l, &input, representatives, false, 480))
+        if (!ai_pack(&input, representatives, false, 480))
             input.failed = true;
         if (input.failed || ai_estimate(input.data) <= 2400)
             break;
@@ -1067,11 +1343,7 @@ static bool generate_profile(Job *j) {
         return false;
     }
     j->output_limit = 2048;
-    J *budget_settings = jget(root(l), "settings"), *budget = jget(budget_settings, "ai_budget");
-    if (jnum(budget, "key") ==
-            ai_budget_key(jstr(budget_settings, "ai_url"), jstr(budget_settings, "ai_model")) &&
-        jnum(budget, "parameter") <= 2)
-        j->output_parameter = (unsigned)jnum(budget, "parameter");
+    apply_saved_output_parameter(j);
     progress(j, "正在把收藏线索写成画像…");
     char *answer =
         input.failed
@@ -1101,9 +1373,13 @@ static bool generate_profile(Job *j) {
     J *p = d ? yyjson_val_mut_copy(l->doc, yyjson_doc_get_root(d)) : NULL;
     if (d)
         yyjson_doc_free(d);
+    if (!yyjson_mut_is_obj(p)) {
+        error_set(j->error, sizeof(j->error), "AI 返回的画像不是有效 JSON。");
+        return false;
+    }
     jset(l, p, "classifications", jclone(l, records));
     char stamp[17];
-    profile_fingerprint(l, false, stamp);
+    profile_fingerprint(l, stamp);
     jtext(l, p, "source_stamp", stamp);
     jnumber(l, p, "source_version", 2);
     jnumber(l, p, "classification_pending", j->retry_count);
@@ -1215,12 +1491,12 @@ static J *collection_topics(Library *l) {
         J *topic;
         size_t x, xn;
         yyjson_mut_arr_foreach(jget(repo, "topics"), x, xn, topic) {
-            const char *name = yyjson_mut_get_str(topic);
-            if (!name || !*name)
+            const char *name = jval_str(topic);
+            if (!*name)
                 continue;
             bool duplicate = false;
             for (size_t k = 0; k < x; k++)
-                if (!_stricmp(name, yyjson_mut_get_str(yyjson_mut_arr_get(jget(repo, "topics"), k))))
+                if (!_stricmp(name, jval_str(yyjson_mut_arr_get(jget(repo, "topics"), k))))
                     duplicate = true;
             if (duplicate)
                 continue;
@@ -1290,14 +1566,18 @@ static J *discovery_context(Library *l, char *e) {
         yyjson_mut_arr_append(dimensions, dimension);
     }
     jset(l, context, "dimensions", dimensions);
-    J *ignored = yyjson_mut_arr(l->doc), *feedback;
-    size_t i, n;
+    J *ignored = yyjson_mut_arr(l->doc), *feedback, *recent[20] = {0};
+    size_t i, n, seen_ignored = 0;
     J *feedbacks = jget(root(l), "feedback");
-    n = yyjson_mut_arr_size(feedbacks);
-    for (i = n; i > 0; i--) {
-        feedback = yyjson_mut_arr_get(feedbacks, i - 1);
-        if (strcmp(jstr(feedback, "state"), "ignored") || yyjson_mut_arr_size(ignored) >= 20)
-            continue;
+    yyjson_mut_arr_foreach(feedbacks, i, n, feedback) {
+        if (!strcmp(jstr(feedback, "state"), "ignored")) {
+            recent[seen_ignored % 20] = feedback;
+            seen_ignored++;
+        }
+    }
+    size_t keep = seen_ignored < 20 ? seen_ignored : 20;
+    for (size_t offset = 0; offset < keep; offset++) {
+        feedback = recent[(seen_ignored - 1 - offset) % 20];
         J *repo = jget(feedback, "repo");
         if (!repo)
             repo = find_candidate(l, jnum(feedback, "id"));
@@ -1330,13 +1610,38 @@ static int discovery_compare(const void *one, const void *two) {
     b = jnum(r, "id");
     return a < b ? -1 : a > b;
 }
+static bool query_word_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+static bool text_contains_ident(const char *text, const char *ident, size_t n) {
+    size_t total = strlen(text);
+    if (n < 3 || n > total)
+        return false;
+    for (size_t i = 0; i <= total - n; i++)
+        if (!_strnicmp(text + i, ident, n) && (!i || !query_word_char((unsigned char)text[i - 1])) &&
+            !query_word_char((unsigned char)text[i + n]))
+            return true;
+    return false;
+}
 static bool query_safe(Library *l, const char *text) {
     if (!discovery_query_valid(text))
         return false;
+    const char *account = jstr(root(l), "account");
     J *repo;
     size_t i, n;
-    yyjson_mut_arr_foreach(jget(root(l), "repos"), i, n,
-                           repo) if (jbool(repo, "private") && text_mentions_repo(text, repo)) return false;
+    yyjson_mut_arr_foreach(jget(root(l), "repos"), i, n, repo) {
+        if (!jbool(repo, "private"))
+            continue;
+        if (text_mentions_repo(text, repo))
+            return false;
+        const char *full = jstr(repo, "full_name"), *slash = strchr(full, '/');
+        if (slash && slash > full) {
+            size_t owner_len = (size_t)(slash - full);
+            if ((!*account || strlen(account) != owner_len || _strnicmp(full, account, owner_len)) &&
+                text_contains_ident(text, full, owner_len))
+                return false;
+        }
+    }
     return true;
 }
 static J *discovery_plan_repair(Library *l, J *raw, J *context) {
@@ -1459,6 +1764,7 @@ static bool discover(Job *j) {
     Buffer in = {0};
     char *profile = yyjson_mut_val_write(p, 0, NULL);
     j->output_limit = 1536;
+    apply_saved_output_parameter(j);
     progress(j, "正在寻找贴近兴趣和相邻领域的探索方向…");
     char *answer = ai_call(
         j,
@@ -1538,11 +1844,8 @@ static bool discover(Job *j) {
                     true;
                 if (duplicate)
                     continue;
-                yyjson_val *topics = yyjson_obj_get(v, "topics");
-                if (!*rstr(v, "description") && (!yyjson_is_arr(topics) || !yyjson_arr_size(topics)))
-                    continue;
                 J *r = repo_from_api(j, v, "", NULL);
-                if (!r || !discovery_practical(r))
+                if (!r || !repo_has_material(r) || !discovery_practical(r))
                     continue;
                 jtext(l, r, "query", query);
                 jtext(l, r, "search_intent", jstr(search, "intent"));
@@ -1605,10 +1908,11 @@ static bool discover(Job *j) {
         buf_add(&in, profile ? profile : "{}");
         free(profile);
         buf_add(&in, ",\"candidates\":");
-        append_repos(j, &in, pool, 30);
+        append_repos(&in, pool, 30);
         buf_add(&in, "}");
         progress(j, "正在精选几件值得试试的东西…");
         j->output_limit = 3072;
+        apply_saved_output_parameter(j);
         answer = ai_call(
             j,
             "从真实 candidates 中精选可直接使用的工具、应用或工程组件。只输出 JSON：{\"recommendations\":["

@@ -11,7 +11,8 @@
 #include "yyjson.h"
 
 #define APP_NAME L"Star Library"
-#define APP_VERSION "0.0.11"
+#define APP_VERSION "0.0.12"
+#define APP_VERSION_W L"0.0.12"
 #define PROFILE_STYLE "reflective-v1"
 #define MAX_BODY (32u * 1024u * 1024u)
 #define MAX_REPOS 50000u
@@ -35,7 +36,7 @@ typedef struct {
 typedef struct {
     wchar_t dir[32768];
     char *github_key, *ai_key;
-    bool demo, recovered, migrate_legacy;
+    bool demo, recovered, migrate_legacy, keys_unreadable;
 } Storage;
 typedef struct {
     const wchar_t *method;
@@ -89,10 +90,13 @@ void buf_add(Buffer *b, const char *s);
 void buf_num(Buffer *b, uint64_t n);
 void buf_json_string(Buffer *b, const char *s);
 void buf_drop(Buffer *b);
+size_t utf8_clamp(const char *s, size_t max_bytes);
 void error_set(char *error, size_t cap, const char *text);
+void error_fmt(char *error, size_t cap, const char *fmt, ...);
 void utc_now(char out[32]);
 J *root(Library *lib);
 J *jget(J *obj, const char *key);
+const char *jval_str(J *value);
 const char *jstr(J *obj, const char *key);
 uint64_t jnum(J *obj, const char *key);
 bool jbool(J *obj, const char *key);
@@ -109,6 +113,7 @@ bool library_validate(Library *lib, char *error);
 bool library_clone(Library *to, Library *from);
 void library_free(Library *lib);
 void library_touch(Library *lib);
+/* Free with free(). */
 char *library_json(Library *lib, size_t *n);
 bool repo_annotate(Library *lib, uint64_t id, const char *tags, const char *note, char *error);
 bool profile_accept(Library *lib, const char *json, char *error);
@@ -138,15 +143,14 @@ bool summary_accept(Library *lib, J *batch, const char *json, char *error);
 J *summary_results(Library *lib, J *batch, const char *json);
 J *ai_response_items(Library *lib, const char *json, const char *key);
 bool summary_apply(Library *lib, J *source, J *result);
-void profile_fingerprint(Library *lib, bool include_notes, char out[17]);
+void profile_fingerprint(Library *lib, char out[17]);
 bool profile_current(Library *lib);
 bool profile_classifications_valid(Library *lib, J *records, J *packet, char *error);
 J *profile_classification_results(Library *lib, J *batch, const char *json);
 J *profile_classification_cached(Library *lib, J *repo);
 bool profile_classification_apply(Library *lib, J *source, J *result);
 unsigned profile_counts(J *profile, unsigned counts[6]);
-bool storage_commit(Storage *st, Library *next, Library *previous, const char *github_key, const char *ai_key,
-                    char *error);
+bool storage_commit(Storage *st, Library *next, const char *github_key, const char *ai_key, char *error);
 
 bool storage_init(Storage *st, const wchar_t *override_dir, char *error);
 bool storage_load(Storage *st, Library *lib, char *error);
@@ -156,9 +160,10 @@ bool storage_keys_save(Storage *st, char *error);
 void storage_keys_load(Storage *st);
 bool file_write(const wchar_t *path, const void *data, size_t n);
 char *file_read(const wchar_t *path, size_t *n);
-void storage_path(Storage *st, const wchar_t *name, wchar_t *out);
+bool storage_path(Storage *st, const wchar_t *name, wchar_t *out);
 
 bool http_request(const Request *req, Response *res, HANDLE cancel);
+void http_cleanup(void);
 char *ai_endpoint(const char *input, char *error);
 void response_free(Response *r);
 extern Transport network_transport;
@@ -171,4 +176,5 @@ const char *repo_avatar_url(J *repo, char fallback[1024]);
 unsigned char *avatar_decode(const void *data, size_t size);
 void avatars_init(Storage *storage, HWND notify);
 const unsigned char *avatar_pixels(uint64_t owner, const char *url, bool connected);
+const unsigned char *avatar_pixels_ex(uint64_t owner, const char *url, bool connected, uint64_t *tag);
 void avatars_free(void);

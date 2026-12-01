@@ -1,4 +1,5 @@
 #include "star.h"
+#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,13 +115,61 @@ void buf_drop(Buffer *b) {
     mem_free(b->data);
     memset(b, 0, sizeof(*b));
 }
+static size_t utf8_trim_tail(const char *s, size_t n) {
+    if (!n)
+        return 0;
+    size_t pos = n;
+    while (pos && ((unsigned char)s[pos - 1] & 0xc0) == 0x80)
+        pos--;
+    if (!pos)
+        return 0;
+    unsigned char lead = (unsigned char)s[pos - 1];
+    size_t expected = lead < 0x80            ? 1
+                      : (lead & 0xe0) == 0xc0 ? 2
+                      : (lead & 0xf0) == 0xe0 ? 3
+                      : (lead & 0xf8) == 0xf0 ? 4
+                                              : 0;
+    if (!expected || n - (pos - 1) < expected)
+        return pos - 1;
+    return n;
+}
+size_t utf8_clamp(const char *s, size_t max_bytes) {
+    if (!s || !max_bytes)
+        return 0;
+    size_t n = strlen(s);
+    if (n <= max_bytes)
+        return n;
+    return utf8_trim_tail(s, max_bytes);
+}
 void error_set(char *e, size_t cap, const char *s) {
     if (e && cap) {
-        size_t n = strlen(s);
-        if (n >= cap)
-            n = cap - 1;
+        if (!s) {
+            e[0] = 0;
+            return;
+        }
+        size_t n = utf8_clamp(s, cap - 1);
         memcpy(e, s, n);
         e[n] = 0;
+    }
+}
+void error_fmt(char *e, size_t cap, const char *fmt, ...) {
+    if (!e || !cap)
+        return;
+    if (!fmt) {
+        e[0] = 0;
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int written = vsnprintf(e, cap, fmt, args);
+    va_end(args);
+    if (written < 0) {
+        e[0] = 0;
+        return;
+    }
+    if ((size_t)written >= cap) {
+        size_t safe = utf8_trim_tail(e, cap - 1);
+        e[safe] = 0;
     }
 }
 void utc_now(char out[32]) {
@@ -135,9 +184,12 @@ J *root(Library *l) {
 J *jget(J *o, const char *k) {
     return yyjson_mut_obj_get(o, k);
 }
-const char *jstr(J *o, const char *k) {
-    const char *s = yyjson_mut_get_str(jget(o, k));
+const char *jval_str(J *v) {
+    const char *s = yyjson_mut_get_str(v);
     return s ? s : "";
+}
+const char *jstr(J *o, const char *k) {
+    return jval_str(jget(o, k));
 }
 uint64_t jnum(J *o, const char *k) {
     return yyjson_mut_get_uint(jget(o, k));
@@ -217,6 +269,37 @@ static int compare_ids(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y ? 1 : 0;
 }
+typedef struct {
+    uint64_t id;
+    J *val;
+} IdEntry;
+static int compare_id_entry(const void *a, const void *b) {
+    uint64_t x = ((const IdEntry *)a)->id, y = ((const IdEntry *)b)->id;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static IdEntry *id_index_build(J *arr, size_t *out_count) {
+    size_t count = yyjson_mut_arr_size(arr);
+    *out_count = count;
+    IdEntry *idx = mem_alloc((count ? count : 1) * sizeof(*idx));
+    if (!idx)
+        return NULL;
+    size_t i, n;
+    J *v;
+    yyjson_mut_arr_foreach(arr, i, n, v) {
+        idx[i].id = jnum(v, "id");
+        idx[i].val = v;
+    }
+    if (count > 1)
+        qsort(idx, count, sizeof(*idx), compare_id_entry);
+    return idx;
+}
+static J *id_index_find(const IdEntry *idx, size_t count, uint64_t id) {
+    if (!idx || !count)
+        return NULL;
+    IdEntry key = {id, NULL};
+    const IdEntry *found = bsearch(&key, idx, count, sizeof(*idx), compare_id_entry);
+    return found ? found->val : NULL;
+}
 unsigned dimension_mask(J *dimensions) {
     if (!yyjson_mut_is_arr(dimensions) || !yyjson_mut_arr_size(dimensions) ||
         yyjson_mut_arr_size(dimensions) > 3)
@@ -261,20 +344,27 @@ bool version_newer(const char *candidate, const char *current) {
 }
 uint64_t discovery_weight(Library *l, J *repo) {
     unsigned penalty = 0;
-    J *feedback;
-    size_t i, n;
+    J *feedback, *recent[100] = {0};
+    size_t i, n, seen = 0;
     J *items = jget(root(l), "feedback");
-    size_t total = yyjson_mut_arr_size(items);
-    for (size_t index = total; index && index + 100 > total; index--) {
-        feedback = yyjson_mut_arr_get(items, index - 1);
+    yyjson_mut_arr_foreach(items, i, n, feedback) {
+        recent[seen % 100] = feedback;
+        seen++;
+    }
+    size_t keep = seen < 100 ? seen : 100;
+    for (size_t offset = 0; offset < keep; offset++) {
+        feedback = recent[(seen - 1 - offset) % 100];
         if (strcmp(jstr(feedback, "state"), "ignored"))
             continue;
         unsigned shared = 0;
         J *topic, *other;
         size_t x, xn;
         yyjson_mut_arr_foreach(jget(repo, "topics"), i, n, topic) {
+            const char *tname = jval_str(topic);
+            if (!*tname)
+                continue;
             yyjson_mut_arr_foreach(jget(jget(feedback, "repo"), "topics"), x, xn, other) {
-                if (!strcmp(yyjson_mut_get_str(topic), yyjson_mut_get_str(other))) {
+                if (!strcmp(tname, jval_str(other))) {
                     shared++;
                     break;
                 }
@@ -291,8 +381,11 @@ uint64_t discovery_weight(Library *l, J *repo) {
     return stars * 100 / (100 + penalty * 60);
 }
 static bool contains_word(const char *text, const char *word) {
+    size_t wlen = strlen(word);
+    if (!wlen)
+        return false;
     for (; *text; text++)
-        if (!_strnicmp(text, word, strlen(word)))
+        if (!_strnicmp(text, word, wlen))
             return true;
     return false;
 }
@@ -312,7 +405,7 @@ bool discovery_practical(J *repo) {
     size_t i, n;
     yyjson_mut_arr_foreach(jget(repo, "topics"), i, n,
                            topic) for (unsigned k = 0; k < sizeof(bad) / sizeof(bad[0]);
-                                       k++) if (!_stricmp(yyjson_mut_get_str(topic), bad[k])) return false;
+                                       k++) if (!_stricmp(jval_str(topic), bad[k])) return false;
     const char *phrases[] = {"list of project ideas",
                              "list of projects for",
                              "programming exercises",
@@ -367,6 +460,9 @@ bool library_validate(Library *l, char *e) {
             id = jnum(v, "id");
             if (!yyjson_mut_is_obj(v) || !id || !valid_text(v, "full_name", 300) || !*jstr(v, "full_name") ||
                 !strchr(jstr(v, "full_name"), '/') || !valid_text(v, "description", 32000) ||
+                !valid_text(v, "language", 128) || !valid_text(v, "pushed_at", 64) ||
+                !valid_text(v, "starred_at", 64) || !valid_text(v, "visibility_status", 64) ||
+                (jget(v, "stars") && !yyjson_mut_is_uint(jget(v, "stars"))) ||
                 !valid_text(v, "note", 65536) || !valid_text(v, "ai_summary", 65536) ||
                 !valid_text(v, "summary_language", 16) || !valid_text(v, "summary_status", 32) ||
                 !valid_text(v, "summary_source", 16) || !valid_text(v, "summary_requested", 16) ||
@@ -408,8 +504,21 @@ bool library_validate(Library *l, char *e) {
     for (int k = 0; k < 4; k++)
         if (!valid_text(settings, fields[k], k == 3 ? 65536 : 8192))
             goto bad;
-    if (yyjson_mut_arr_size(jget(r, "feedback")) > MAX_REPOS)
+    J *feedbacks = jget(r, "feedback");
+    if (yyjson_mut_arr_size(feedbacks) > MAX_REPOS)
         goto bad;
+    yyjson_mut_arr_foreach(feedbacks, i, n, v) {
+        if (!yyjson_mut_is_obj(v) || (jget(v, "id") && !yyjson_mut_is_uint(jget(v, "id"))) ||
+            !valid_text(v, "state", 32))
+            goto bad;
+        J *frepo = jget(v, "repo");
+        if (frepo) {
+            if (!yyjson_mut_is_obj(frepo))
+                goto bad;
+            if (jget(frepo, "topics") && !valid_string_array(jget(frepo, "topics"), 100))
+                goto bad;
+        }
+    }
     J *profile = jget(r, "profile");
     if (profile && !yyjson_mut_is_null(profile) && !profile_validate_value(l, profile, e))
         goto bad;
@@ -501,13 +610,14 @@ bool repo_annotate(Library *l, uint64_t id, const char *tags, const char *note, 
     library_touch(l);
     return true;
 }
-static bool evidence_valid(Library *l, J *a) {
+static bool evidence_valid_indexed(const IdEntry *repos_idx, size_t repos_count, J *a) {
     size_t i, n;
     J *v;
     if (!yyjson_mut_is_arr(a) || !yyjson_mut_arr_size(a) || yyjson_mut_arr_size(a) > 50)
         return false;
     yyjson_mut_arr_foreach(a, i, n, v) if (!yyjson_mut_is_uint(v) ||
-                                           !find_repo(l, yyjson_mut_get_uint(v))) return false;
+                                           !id_index_find(repos_idx, repos_count, yyjson_mut_get_uint(v)))
+        return false;
     return true;
 }
 static bool word_char(unsigned char c) {
@@ -519,7 +629,18 @@ bool text_mentions_repo(const char *text, J *repo) {
     size_t n = strlen(name), total = strlen(text);
     if (*full && strstr(text, full))
         return true;
-    if (n < 3 || n > total)
+    bool non_ascii = false;
+    size_t codepoints = 0;
+    for (size_t k = 0; k < n; k++) {
+        unsigned char c = (unsigned char)name[k];
+        if (c >= 0x80)
+            non_ascii = true;
+        if ((c & 0xc0) != 0x80)
+            codepoints++;
+    }
+    if (non_ascii ? codepoints < 4 : n < 3)
+        return false;
+    if (n > total)
         return false;
     for (size_t i = 0; i <= total - n; i++)
         if (!_strnicmp(text + i, name, n) && (!i || !word_char((unsigned char)text[i - 1])) &&
@@ -540,8 +661,14 @@ char *profile_reflection(J *p) {
 }
 bool profile_validate_value(Library *l, J *p, char *e) {
     J *a, *v;
-    size_t i, n;
+    size_t i, n, repos_count = 0, sufficient_count = 0;
+    IdEntry *repos_idx = NULL;
+    uint64_t *sufficient_ids = NULL;
+    bool ok = false;
     if (!yyjson_mut_is_obj(p) || !valid_text(p, "summary", 20000) || !*jstr(p, "summary"))
+        goto bad;
+    repos_idx = id_index_build(jget(root(l), "repos"), &repos_count);
+    if (!repos_idx)
         goto bad;
     const char *keys[] = {"interests", "preferences"};
     for (int k = 0; k < 2; k++) {
@@ -550,7 +677,7 @@ bool profile_validate_value(Library *l, J *p, char *e) {
             goto bad;
         yyjson_mut_arr_foreach(a, i, n, v) {
             if (!valid_text(v, "name", 256) || !*jstr(v, "name") || !valid_text(v, "reason", 4096) ||
-                !*jstr(v, "reason") || !evidence_valid(l, jget(v, "evidence")))
+                !*jstr(v, "reason") || !evidence_valid_indexed(repos_idx, repos_count, jget(v, "evidence")))
                 goto bad;
             if (k == 0 && strcmp(jstr(v, "confidence"), "low") && strcmp(jstr(v, "confidence"), "medium") &&
                 strcmp(jstr(v, "confidence"), "high"))
@@ -558,32 +685,42 @@ bool profile_validate_value(Library *l, J *p, char *e) {
         }
     }
     if (jget(p, "classifications")) {
-        if (!profile_classifications_valid(l, jget(p, "classifications"), NULL, e) ||
+        J *records = jget(p, "classifications");
+        if (!profile_classifications_valid(l, records, NULL, e) ||
             !valid_text(p, "source_stamp", 16) || strlen(jstr(p, "source_stamp")) != 16 ||
             (jnum(p, "source_version") != 2 && !yyjson_mut_is_bool(jget(p, "includes_notes"))))
             goto bad;
+        size_t rec_total = yyjson_mut_arr_size(records);
+        sufficient_ids = mem_alloc((rec_total ? rec_total : 1) * sizeof(*sufficient_ids));
+        if (!sufficient_ids)
+            goto bad;
+        yyjson_mut_arr_foreach(records, i, n, v) {
+            if (jbool(v, "sufficient"))
+                sufficient_ids[sufficient_count++] = jnum(v, "id");
+        }
+        if (sufficient_count > 1)
+            qsort(sufficient_ids, sufficient_count, sizeof(*sufficient_ids), compare_ids);
         J *paragraphs = jget(p, "narrative");
         if (!yyjson_mut_is_arr(paragraphs) || yyjson_mut_arr_size(paragraphs) < 2 ||
             yyjson_mut_arr_size(paragraphs) > 3)
             goto bad;
         yyjson_mut_arr_foreach(paragraphs, i, n, v) {
-            if (!valid_text(v, "text", 2400) || !*jstr(v, "text") || !evidence_valid(l, jget(v, "evidence")))
+            J *ev = jget(v, "evidence");
+            if (!valid_text(v, "text", 2400) || !*jstr(v, "text") ||
+                !evidence_valid_indexed(repos_idx, repos_count, ev))
                 goto bad;
             size_t ei, en;
             J *id;
-            yyjson_mut_arr_foreach(jget(v, "evidence"), ei, en, id) {
-                bool found = false;
-                size_t ci, cn;
-                J *record;
-                yyjson_mut_arr_foreach(jget(p, "classifications"), ci, cn,
-                                       record) if (jnum(record, "id") == yyjson_mut_get_uint(id) &&
-                                                   jbool(record, "sufficient")) found = true;
-                if (!found)
+            uint64_t seen[50];
+            size_t seen_count = 0;
+            yyjson_mut_arr_foreach(ev, ei, en, id) {
+                uint64_t uid = yyjson_mut_get_uint(id);
+                if (!sufficient_count || !bsearch(&uid, sufficient_ids, sufficient_count, sizeof(uid), compare_ids))
                     goto bad;
-                for (size_t x = 0; x < ei; x++)
-                    if (yyjson_mut_get_uint(yyjson_mut_arr_get(jget(v, "evidence"), x)) ==
-                        yyjson_mut_get_uint(id))
+                for (size_t x = 0; x < seen_count; x++)
+                    if (seen[x] == uid)
                         goto bad;
+                seen[seen_count++] = uid;
             }
         }
     } else if (jget(p, "narrative"))
@@ -594,16 +731,21 @@ bool profile_validate_value(Library *l, J *p, char *e) {
         char *reflection = profile_reflection(p);
         bool valid = reflection && strlen(reflection) <= 2400 && !strpbrk(reflection, "0123456789/%\r\n");
         J *repo;
-        yyjson_mut_arr_foreach(jget(root(l), "repos"), i, n,
-                               repo) if (reflection && text_mentions_repo(reflection, repo)) valid = false;
+        yyjson_mut_arr_foreach(jget(root(l), "repos"), i, n, repo) {
+            if (jbool(repo, "active") && reflection && text_mentions_repo(reflection, repo))
+                valid = false;
+        }
         mem_free(reflection);
         if (!valid)
             goto bad;
     }
-    return true;
+    ok = true;
 bad:
-    error_set(e, 1024, "画像缺少有效字段或真实仓库证据，已保留上一份画像。");
-    return false;
+    mem_free(sufficient_ids);
+    mem_free(repos_idx);
+    if (!ok)
+        error_set(e, 1024, "画像缺少有效字段或真实仓库证据，已保留上一份画像。");
+    return ok;
 }
 
 const char *dimension_names[6] = {"理解原理", "动手构建", "效率偏好", "表达创造", "探索新奇", "信息秩序"};
@@ -737,6 +879,47 @@ bool summary_apply(Library *l, J *source, J *v) {
     library_touch(l);
     return true;
 }
+static const char *skip_json_string(const char *p) {
+    if (*p != '"')
+        return p;
+    p++;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            if (!*p)
+                return p;
+        } else if (*p == '"')
+            return p + 1;
+        p++;
+    }
+    return p;
+}
+static const char *skip_json_value(const char *p) {
+    unsigned depth = 0;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') {
+            p = skip_json_string(p);
+            if (!depth)
+                return p;
+        } else if (c == '{' || c == '[') {
+            depth++;
+            p++;
+        } else if (c == '}' || c == ']') {
+            if (!depth)
+                return p;
+            depth--;
+            p++;
+            if (!depth)
+                return p;
+        } else if (!depth && (c == ',' || c <= ' ')) {
+            return p;
+        } else {
+            p++;
+        }
+    }
+    return p;
+}
 J *ai_response_items(Library *l, const char *json, const char *key) {
     J *items = NULL;
     yyjson_doc *d = json ? yyjson_read(json, strlen(json), 0) : NULL;
@@ -750,17 +933,26 @@ J *ai_response_items(Library *l, const char *json, const char *key) {
         while (*p && (unsigned char)*p <= ' ')
             p++;
         if (*p++ == '{') {
-            while (*p && (unsigned char)*p <= ' ')
-                p++;
             size_t key_len = strlen(key);
-            if (*p == '"' && !strncmp(p + 1, key, key_len) && p[key_len + 1] == '"') {
-                p += key_len + 2;
+            while (*p) {
+                while (*p && ((unsigned char)*p <= ' ' || *p == ','))
+                    p++;
+                if (*p != '"')
+                    break;
+                const char *kstart = p + 1;
+                const char *kend = skip_json_string(p);
+                if (kend == p || kend[-1] != '"')
+                    break;
+                bool match = (size_t)(kend - 1 - kstart) == key_len && !strncmp(kstart, key, key_len);
+                p = kend;
                 while (*p && (unsigned char)*p <= ' ')
                     p++;
-                if (*p == ':') {
+                if (*p != ':')
+                    break;
+                p++;
+                while (*p && (unsigned char)*p <= ' ')
                     p++;
-                    while (*p && (unsigned char)*p <= ' ')
-                        p++;
+                if (match) {
                     if (*p == '[') {
                         p++;
                         items = yyjson_mut_arr(l->doc);
@@ -783,7 +975,9 @@ J *ai_response_items(Library *l, const char *json, const char *key) {
                             p++;
                         }
                     }
+                    break;
                 }
+                p = skip_json_value(p);
             }
         }
     }
@@ -830,6 +1024,7 @@ bool summary_accept(Library *l, J *batch, const char *json, char *e) {
     size_t total = yyjson_mut_arr_size(batch);
     if (!total || total > 20 || !yyjson_mut_is_arr(items) || yyjson_mut_arr_size(items) != total)
         goto bad;
+    J *sources[20] = {0}, *results[20] = {0};
     yyjson_mut_arr_foreach(items, i, n, v) {
         uint64_t id = jnum(v, "id");
         J *r = NULL;
@@ -838,35 +1033,21 @@ bool summary_accept(Library *l, J *batch, const char *json, char *e) {
             if (jnum(candidate, "id") == id)
                 r = candidate;
         }
-        char input_stamp[17], current_stamp[17];
-        summary_fingerprint(r, input_stamp);
-        summary_fingerprint(summary_target(l, r), current_stamp);
-        if (!yyjson_mut_is_uint(jget(v, "id")) || !r || !summary_target(l, r) ||
-            strcmp(input_stamp, current_stamp) || !valid_text(v, "status", 16) ||
-            !valid_text(v, "summary", 600) || !chinese_text(jstr(v, "summary")) ||
-            strpbrk(jstr(v, "summary"), "\r\n") ||
-            (strcmp(jstr(v, "status"), "ready") && strcmp(jstr(v, "status"), "insufficient")))
-            goto bad;
-        if (!strcmp(jstr(v, "status"), "insufficient")) {
-            if (strcmp(jstr(v, "summary"), "资料不足"))
-                goto bad;
-        } else if (!summary_has_material(r))
+        if (!r || !summary_valid(l, r, v))
             goto bad;
         for (size_t k = 0; k < i; k++)
-            if (jnum(yyjson_mut_arr_get(items, k), "id") == id)
+            if (jnum(results[k], "id") == id)
                 goto bad;
+        sources[i] = r;
+        results[i] = v;
     }
-    yyjson_mut_arr_foreach(items, i, n, v) {
-        J *source = NULL;
-        for (size_t k = 0; k < total; k++)
-            if (jnum(yyjson_mut_arr_get(batch, k), "id") == jnum(v, "id"))
-                source = yyjson_mut_arr_get(batch, k);
-        J *r = summary_target(l, source);
+    for (size_t k = 0; k < total; k++) {
+        J *r = summary_target(l, sources[k]);
         char stamp[17];
         summary_fingerprint(r, stamp);
-        jtext(l, r, "ai_summary", jstr(v, "summary"));
+        jtext(l, r, "ai_summary", jstr(results[k], "summary"));
         jtext(l, r, "summary_language", "zh");
-        jtext(l, r, "summary_status", jstr(v, "status"));
+        jtext(l, r, "summary_status", jstr(results[k], "status"));
         jtext(l, r, "summary_source", stamp);
         yyjson_mut_obj_remove_str(r, "summary_requested");
         jnumber(l, r, "version", jnum(r, "version") + 1);
@@ -877,7 +1058,7 @@ bad:
     error_set(e, 1024, "概括结果无效，可重试对应项目。");
     return false;
 }
-void profile_fingerprint(Library *l, bool notes, char out[17]) {
+void profile_fingerprint(Library *l, char out[17]) {
     uint64_t sum = 0;
     unsigned count = 0;
     size_t i, n;
@@ -891,7 +1072,6 @@ void profile_fingerprint(Library *l, bool notes, char out[17]) {
         count++;
     }
     sprintf_s(out, 17, "%016llx", (unsigned long long)(sum ^ ((uint64_t)count << 32)));
-    (void)notes;
 }
 bool profile_current(Library *l) {
     J *p = jget(root(l), "profile");
@@ -900,14 +1080,14 @@ bool profile_current(Library *l) {
         return true; /* Legacy reports are shown until a manual update. */
     if (jnum(p, "source_version") != 2)
         return true;
-    profile_fingerprint(l, jbool(p, "includes_notes"), stamp);
+    profile_fingerprint(l, stamp);
     return !strcmp(stamp, jstr(p, "source_stamp"));
 }
 static void classification_fingerprint(J *repo, char out[17]) {
     sprintf_s(out, 17, "%016llx", (unsigned long long)hash_array(repo_hash(repo), jget(repo, "tags")));
 }
-static bool classification_valid(Library *l, J *v, J *source) {
-    J *r = find_repo(l, jnum(v, "id")), *axes = jget(v, "axes");
+static bool classification_valid_repo(J *r, J *v, J *source) {
+    J *axes = jget(v, "axes");
     if (!yyjson_mut_is_uint(jget(v, "id")) || !r || !yyjson_mut_is_bool(jget(v, "sufficient")) ||
         !yyjson_mut_is_arr(axes) || yyjson_mut_arr_size(axes) > 3 ||
         (!jbool(v, "sufficient") && yyjson_mut_arr_size(axes)))
@@ -931,6 +1111,9 @@ static bool classification_valid(Library *l, J *v, J *source) {
         mask |= 1u << dim;
     }
     return true;
+}
+static bool classification_valid(Library *l, J *v, J *source) {
+    return classification_valid_repo(find_repo(l, jnum(v, "id")), v, source);
 }
 J *profile_classification_cached(Library *l, J *repo) {
     J *cached = jget(repo, "interest_classification");
@@ -975,31 +1158,52 @@ J *profile_classification_results(Library *l, J *batch, const char *json) {
     return valid;
 }
 bool profile_classifications_valid(Library *l, J *records, J *packet, char *e) {
-    size_t i, n;
+    size_t i, n, repos_count = 0, packet_count = 0;
     J *v;
+    IdEntry *repos_idx = NULL, *packet_idx = NULL;
+    uint64_t *rec_ids = NULL;
+    bool ok = false;
     if (!yyjson_mut_is_arr(records) || yyjson_mut_arr_size(records) > MAX_REPOS ||
         (packet && yyjson_mut_arr_size(records) != yyjson_mut_arr_size(packet)))
         goto bad;
+    size_t count = yyjson_mut_arr_size(records);
+    repos_idx = id_index_build(jget(root(l), "repos"), &repos_count);
+    if (!repos_idx)
+        goto bad;
+    if (packet) {
+        packet_idx = id_index_build(packet, &packet_count);
+        if (!packet_idx)
+            goto bad;
+    }
+    rec_ids = mem_alloc((count ? count : 1) * sizeof(*rec_ids));
+    if (!rec_ids)
+        goto bad;
     yyjson_mut_arr_foreach(records, i, n, v) {
         uint64_t id = jnum(v, "id");
-        if (!classification_valid(l, v, NULL))
+        J *repo = id_index_find(repos_idx, repos_count, id);
+        if (!classification_valid_repo(repo, v, NULL))
             goto bad;
         if (packet) {
-            J *found = NULL;
-            size_t pi, pn;
-            J *pr;
-            yyjson_mut_arr_foreach(packet, pi, pn, pr) if (jnum(pr, "id") == id) found = pr;
-            if (!found || !classification_valid(l, v, found))
+            J *found = id_index_find(packet_idx, packet_count, id);
+            if (!found || !classification_valid_repo(repo, v, found))
                 goto bad;
         }
-        for (size_t k = 0; k < i; k++)
-            if (jnum(yyjson_mut_arr_get(records, k), "id") == id)
+        rec_ids[i] = id;
+    }
+    if (count > 1) {
+        qsort(rec_ids, count, sizeof(*rec_ids), compare_ids);
+        for (size_t k = 1; k < count; k++)
+            if (rec_ids[k] == rec_ids[k - 1])
                 goto bad;
     }
-    return true;
+    ok = true;
 bad:
-    error_set(e, 1024, "兴趣分类结果无效；已保存的分类进度保留，可重试未完成项目。");
-    return false;
+    mem_free(rec_ids);
+    mem_free(packet_idx);
+    mem_free(repos_idx);
+    if (!ok)
+        error_set(e, 1024, "兴趣分类结果无效；已保存的分类进度保留，可重试未完成项目。");
+    return ok;
 }
 unsigned profile_counts(J *p, unsigned counts[6]) {
     memset(counts, 0, 6 * sizeof(*counts));

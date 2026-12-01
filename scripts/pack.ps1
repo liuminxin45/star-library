@@ -117,18 +117,30 @@ function Invoke-StarUiCheck {
     param([string]$Executable, [string]$Report)
     $runReport = $Report + '.' + [Guid]::NewGuid().ToString('N') + '.txt'
     $data = $runReport + '.data'
-    $process = Start-Process -FilePath $Executable -ArgumentList @('--ui-test', ('"' + $runReport + '"'),
-        '--data-dir', ('"' + $data + '"')) -WindowStyle Hidden -PassThru
-    if (!$process.WaitForExit(60000)) {
-        $process.Kill(); $process.WaitForExit()
-        throw 'Native UI checks timed out.'
+    try {
+        $process = Start-Process -FilePath $Executable -ArgumentList @('--ui-test', ('"' + $runReport + '"'),
+            '--data-dir', ('"' + $data + '"')) -WindowStyle Hidden -PassThru
+        if (!$process.WaitForExit(60000)) {
+            $process.Kill(); $process.WaitForExit()
+            throw 'Native UI checks timed out.'
+        }
+        if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $runReport)) { throw 'Native UI checks failed.' }
+        $text = Get-Content -LiteralPath $runReport -Raw -Encoding utf8
+        if ($text -notmatch 'UI RESULT PASS' -or $text -match '(?m)^FAIL ') { throw 'Native UI report did not pass.' }
+        Move-Item -LiteralPath $runReport -Destination $Report -Force
+        if (Test-Path -LiteralPath ($runReport + '.bmp')) {
+            Move-Item -LiteralPath ($runReport + '.bmp') -Destination ($Report + '.bmp') -Force
+        }
+        Write-Host $text
+    } finally {
+        $reportDir = [IO.Path]::GetFullPath((Split-Path -Parent $Report))
+        $resolvedData = [IO.Path]::GetFullPath($data)
+        if ($resolvedData.StartsWith($reportDir + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -and
+            (Test-Path -LiteralPath $resolvedData)) {
+            Remove-Item -LiteralPath $resolvedData -Recurse -Force
+        }
+        foreach ($stale in @($runReport, ($runReport + '.bmp'))) {
+            if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+        }
     }
-    if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $runReport)) { throw 'Native UI checks failed.' }
-    $text = Get-Content -LiteralPath $runReport -Raw -Encoding utf8
-    if ($text -notmatch 'UI RESULT PASS' -or $text -match '(?m)^FAIL ') { throw 'Native UI report did not pass.' }
-    Move-Item -LiteralPath $runReport -Destination $Report -Force
-    if (Test-Path -LiteralPath ($runReport + '.bmp')) {
-        Move-Item -LiteralPath ($runReport + '.bmp') -Destination ($Report + '.bmp') -Force
-    }
-    Write-Host $text
 }

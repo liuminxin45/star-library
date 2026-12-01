@@ -1,5 +1,6 @@
 #include "star.h"
 #include "graphics.h"
+#include "icons.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -29,7 +30,6 @@ enum {
     ACT_CANCEL,
     ACT_AI_TEST,
     ACT_GH_HELP,
-    ACT_REVEAL,
     ACT_DIR,
     ACT_ABOUT,
     ACT_SCROLL,
@@ -40,6 +40,8 @@ enum {
     ACT_CONCURRENCY,
     ACT_RELEASE,
     ACT_STAR_ME,
+    ACT_CLEAR_SEARCH,
+    ACT_RESET_FILTER,
     ACT_EVIDENCE = 100000
 };
 enum { EDIT_SEARCH = 301, EDIT_GH_KEY, EDIT_AI_URL, EDIT_AI_MODEL, EDIT_AI_KEY };
@@ -51,7 +53,8 @@ typedef struct {
     bool mouse_hidden;
 } Target;
 typedef struct {
-    unsigned bg, sidebar, surface, raised, hover, text, muted, faint, border, accent, accent_text;
+    unsigned bg, sidebar, surface, raised, hover, input_bg, text, muted, faint, border, border_strong,
+        accent, accent_text, star_gold, ok, shadow;
 } Palette;
 typedef struct {
     int scroll, filter, sort;
@@ -90,7 +93,7 @@ typedef struct {
     UINT dpi, font_dpi;
     float width, height, side;
     uint64_t selected;
-    bool light, settings_dirty, loading_edits, close_after_job, test_preview;
+    bool light, settings_dirty, loading_edits, close_after_job, test_preview, owns_mutex, temp_preview_dir;
     wchar_t notice[1024], search_text[512];
     ULONGLONG notice_until;
     J **visible;
@@ -174,10 +177,11 @@ static void redraw(void) {
     InvalidateRect(a.window, NULL, FALSE);
 }
 static Palette colors(void) {
-    Palette p = a.light ? (Palette){0xffffff, 0xf5f5f5, 0xffffff, 0xeeeeee, 0xe7e7e7, 0x242424,
-                                    0x626262, 0x666666, 0xeeeeee, 0x2e60b4, 0xffffff}
-                        : (Palette){0x191919, 0x212121, 0x191919, 0x2b2b2b, 0x353535, 0xececec,
-                                    0xb1b1b1, 0x9e9e9e, 0x2d2d2d, 0x8bb2f1, 0x172234};
+    Palette p =
+        a.light ? (Palette){0xf7f8fa, 0xf0f2f6, 0xffffff, 0xebeff5, 0xf1f5fc, 0xffffff, 0x141923, 0x4d5768,
+                            0x626d80, 0xe2e6ee, 0xc5cedd, 0x2558c4, 0xffffff, 0xc78d1c, 0x168a58, 0x0f172a}
+                : (Palette){0x111318, 0x151821, 0x191d27, 0x212634, 0x252c3d, 0x1b202b, 0xf0f3f8, 0xa0aab8,
+                            0x7c8698, 0x2a3142, 0x3d4861, 0x5b9cff, 0x0b1526, 0xe8b954, 0x3ecf8e, 0x000000};
     return p;
 }
 static void notice(const char *s, bool persistent) {
@@ -186,7 +190,15 @@ static void notice(const char *s, bool persistent) {
         wcsncpy_s(a.notice, 1024, w, _TRUNCATE);
         mem_free(w);
     }
-    a.notice_until = persistent ? 0 : GetTickCount64() + 7000;
+    if (persistent) {
+        a.notice_until = 0;
+        if (a.window)
+            KillTimer(a.window, 1);
+    } else {
+        a.notice_until = GetTickCount64() + 7000;
+        if (a.window)
+            SetTimer(a.window, 1, 7000, NULL);
+    }
     redraw();
 }
 static bool save_library(void) {
@@ -224,6 +236,12 @@ static void clear_filters(void) {
     a.lang_filters = NULL;
     a.lang_count = 0;
 }
+static void drop_library_views(void) {
+    mem_free(a.visible);
+    a.visible = NULL;
+    a.visible_count = 0;
+    clear_filters();
+}
 static bool matches(J *r) {
     if (a.page == PAGE_LIBRARY) {
         if (a.filter == 0 && !jbool(r, "active"))
@@ -236,26 +254,37 @@ static bool matches(J *r) {
     if (*a.language && strcmp(a.language, jstr(r, "language")))
         return false;
     if (*a.search_text) {
-        const char *fields[] = {"full_name", "description", "language",      "ai_summary",
-                                "hook",      "try_idea",    "recommendation"};
+        const char *fields[] = {"full_name", "description", "language", "",
+                                "note",      "hook",        "try_idea", "recommendation"};
         bool found = false;
-        for (int i = 0; i < 7 && !found; i++) {
-            wchar_t *w = wide(jstr(r, fields[i]));
+        for (int i = 0; i < 8 && !found; i++) {
+            const char *val = i == 3 ? repo_caption(r) : jstr(r, fields[i]);
+            if (!*val)
+                continue;
+            wchar_t *w = wide(val);
             if (w) {
                 found = FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, w, -1,
                                         a.search_text, -1, NULL, NULL, NULL, 0) >= 0;
                 mem_free(w);
             }
         }
-        J *tags = jget(r, "tags"), *t;
-        size_t i, n;
-        yyjson_mut_arr_foreach(tags, i, n, t) {
-            wchar_t *w = wide(yyjson_mut_get_str(t));
-            if (w) {
-                if (FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, w, -1,
-                                    a.search_text, -1, NULL, NULL, NULL, 0) >= 0)
-                    found = true;
-                mem_free(w);
+        const char *arr_keys[] = {"tags", "topics"};
+        for (int k = 0; k < 2 && !found; k++) {
+            J *arr = jget(r, arr_keys[k]), *t;
+            size_t i, n;
+            yyjson_mut_arr_foreach(arr, i, n, t) {
+                const char *s = jval_str(t);
+                if (!*s)
+                    continue;
+                wchar_t *w = wide(s);
+                if (w) {
+                    if (FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE, w, -1,
+                                        a.search_text, -1, NULL, NULL, NULL, 0) >= 0)
+                        found = true;
+                    mem_free(w);
+                }
+                if (found)
+                    break;
             }
         }
         if (!found)
@@ -280,10 +309,15 @@ static int compare_repos(const void *one, const void *two) {
     }
     return _stricmp(jstr(x, "full_name"), jstr(y, "full_name"));
 }
+static void clamp_scroll(void) {
+    int max = list_limit();
+    if (a.scroll > max)
+        a.scroll = max;
+    if (a.scroll < 0)
+        a.scroll = 0;
+}
 static void rebuild_visible(void) {
-    mem_free(a.visible);
-    a.visible = NULL;
-    a.visible_count = 0;
+    drop_library_views();
     J *arr = jget(root(&a.library), a.page == PAGE_DISCOVER ? "discoveries" : "repos"), *r;
     size_t i, n, total = yyjson_mut_arr_size(arr);
     a.visible = mem_alloc((total + 1) * sizeof(J *));
@@ -292,11 +326,7 @@ static void rebuild_visible(void) {
     yyjson_mut_arr_foreach(arr, i, n, r) if (matches(r)) a.visible[a.visible_count++] = r;
     if (a.page != PAGE_DISCOVER)
         qsort(a.visible, a.visible_count, sizeof(J *), compare_repos);
-    int max = list_limit();
-    if (a.scroll > max)
-        a.scroll = max;
-    if (a.scroll < 0)
-        a.scroll = 0;
+    clamp_scroll();
     redraw();
 }
 
@@ -312,6 +342,13 @@ static LRESULT CALLBACK edit_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp, U
         InvalidateRect(window, NULL, FALSE);
         return TRUE;
     }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE && window == a.search) {
+        if (GetWindowTextLengthW(a.search) > 0)
+            SetWindowTextW(a.search, L"");
+        else
+            SetFocus(a.window);
+        return 0;
+    }
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
         redraw();
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
@@ -325,7 +362,7 @@ static LRESULT CALLBACK edit_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp, U
                 GetClientRect(window, &bounds);
                 bounds.left += LOWORD(SendMessageW(window, EM_GETMARGINS, 0, 0));
                 Palette p = colors();
-                SetTextColor(dc, RGB((p.muted >> 16) & 255, (p.muted >> 8) & 255, p.muted & 255));
+                SetTextColor(dc, RGB((p.faint >> 16) & 255, (p.faint >> 8) & 255, p.faint & 255));
                 SetBkMode(dc, TRANSPARENT);
                 SelectObject(dc, a.font);
                 DrawTextW(dc, cue, -1, &bounds,
@@ -353,13 +390,16 @@ static void controls_create(void) {
     INITCOMMONCONTROLSEX common = {sizeof(common), ICC_WIN95_CLASSES};
     InitCommonControlsEx(&common);
     a.search = make_edit(EDIT_SEARCH, 0, L"搜索星库");
+    SendMessageW(a.search, EM_SETLIMITTEXT, 511, 0);
     SendMessageW(a.search, EM_SETCUEBANNER, 0, (LPARAM)L"搜索星库…");
     a.ghkey = make_edit(EDIT_GH_KEY, ES_PASSWORD, L"GitHub Token");
     SendMessageW(a.ghkey, EM_SETCUEBANNER, 0, (LPARAM)L"输入 Token");
     a.aiurl = make_edit(EDIT_AI_URL, 0, L"模型接口地址");
     SendMessageW(a.aiurl, EM_SETCUEBANNER, 0, (LPARAM)L"https://api.example.com");
     a.aimodel = make_edit(EDIT_AI_MODEL, 0, L"模型名称");
+    SendMessageW(a.aimodel, EM_SETCUEBANNER, 0, (LPARAM)L"例如 gpt-4o-mini");
     a.aikey = make_edit(EDIT_AI_KEY, ES_PASSWORD, L"模型 API Key");
+    SendMessageW(a.aikey, EM_SETCUEBANNER, 0, (LPARAM)L"输入 API Key");
     a.tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_NOPREFIX, 0, 0, 0, 0,
                                 a.window, NULL, a.instance, NULL);
     TOOLINFOW ti = {sizeof(ti)};
@@ -401,6 +441,12 @@ static SettingsFrame settings_frame(void) {
         w = 720;
     return (SettingsFrame){a.side + (available - w) / 2, 104.0f - a.setting_scroll, w};
 }
+static float search_bar_width(void) {
+    float sw = a.width - a.side - (a.page == PAGE_DISCOVER ? 64 : 422);
+    if (sw > 580)
+        sw = 580;
+    return sw > 120 ? sw : 120;
+}
 static void layout(void) {
     RECT r;
     unsigned previous_columns = card_columns();
@@ -422,10 +468,8 @@ static void layout(void) {
     bool list = a.page == PAGE_LIBRARY || a.page == PAGE_DISCOVER;
     SendMessageW(a.search, EM_SETCUEBANNER, 0,
                  (LPARAM)(a.page == PAGE_DISCOVER ? L"搜索项目…" : L"搜索星库…"));
-    float search_width = a.width - a.side - 410;
-    if (search_width > 580)
-        search_width = 580;
-    position(a.search, a.side + 45, 88, search_width - 28, 24, list);
+    float search_width = search_bar_width();
+    position(a.search, a.side + 66, 88, search_width - 64, 24, list);
     bool settings = a.page == PAGE_SETTINGS;
     SettingsFrame f = settings_frame();
     HWND entries[] = {a.ghkey, a.aiurl, a.aimodel, a.aikey};
@@ -483,8 +527,10 @@ static void set_page(int p) {
         SetWindowTextW(a.search, a.search_text);
         a.loading_edits = false;
     }
-    if (p == PAGE_SETTINGS)
+    if (p == PAGE_SETTINGS) {
         set_settings_edits();
+        update_start();
+    }
     rebuild_visible();
     layout();
     SetFocus(a.window);
@@ -498,10 +544,10 @@ static void target_add(float x, float y, float w, float h, int action, uint64_t 
          (action == ACT_SUMMARY && id)) &&
         (y < 140 || y + h > list_bottom()))
         return;
-    if (a.page == PAGE_PROFILE && x > a.side && action != ACT_PROFILE && (y < 104 || y + h > a.height - 50))
+    if (a.page == PAGE_PROFILE && x > a.side && action != ACT_PROFILE && (y < 96 || y + h > a.height - 50))
         return;
     if (a.page == PAGE_SETTINGS && x > a.side && action != ACT_SCROLL && action != ACT_CANCEL &&
-        (y < 104 || y + h > a.height - 50))
+        (y < 96 || y + h > a.height - 50))
         return;
     if (a.target_count >= 500)
         return;
@@ -521,20 +567,58 @@ static bool focused(int action, uint64_t id) {
 static bool pressed(int action, uint64_t id) {
     return a.pressed_action == action && a.pressed_id == id && hot(action, id);
 }
-static void button(const char *text, float x, float y, float w, int action, uint64_t id, bool primary,
-                   bool disabled) {
+static float draw_icon_text(const char *label, int icon, float x, float y, float w, float h, int font,
+                            unsigned color, unsigned icon_color, bool center) {
+    float iw = icon ? 14.0f : 0, gap = icon && label && *label ? 6.0f : 0;
+    float tw = (label && *label) ? gfx_text_width(&a.gfx, label, font) : 0;
+    float max_tw = w - iw - gap;
+    if (max_tw < 0)
+        max_tw = 0;
+    if (tw > max_tw)
+        tw = max_tw;
+    float span = iw + gap + tw;
+    float sx = center ? x + (w - span) * 0.5f : x;
+    if (sx < x)
+        sx = x;
+    if (icon)
+        gfx_icon(&a.gfx, icon, sx, y + (h - iw) * 0.5f, iw, icon_color, 1.0f);
+    if (label && *label && max_tw > 0)
+        gfx_text(&a.gfx, label, sx + iw + gap, y, max_tw + 2.0f, h, font, color, false);
+    return span;
+}
+static void button_ex(const char *label, int icon, float x, float y, float w, int action, uint64_t id,
+                      bool primary, bool bordered, bool active_tint, bool disabled) {
     Palette p = colors();
-    bool h = hot(action, id) || focused(action, id);
-    if (primary || h)
-        gfx_fill(&a.gfx, x, y, w, 34, 7, primary ? p.accent : p.hover, disabled ? .45f : 1);
-    if (!disabled && pressed(action, id))
-        gfx_fill(&a.gfx, x, y, w, 34, 7, p.text, .14f);
-    if (!disabled && h && primary)
-        gfx_border(&a.gfx, x + 1, y + 1, w - 2, 32, 6, p.accent_text, .55f);
-    gfx_text_center(&a.gfx, text, x + 12, y + 1, w - 24, 32, 1,
-                    disabled ? p.faint : (primary ? p.accent_text : p.text));
+    bool h = hot(action, id) || focused(action, id), down = !disabled && pressed(action, id);
+    if (primary) {
+        gfx_fill(&a.gfx, x, y, w, 34, 8, p.accent, disabled ? .45f : 1);
+        if (!disabled && h)
+            gfx_fill(&a.gfx, x, y, w, 34, 8, p.accent_text, .08f);
+        if (down)
+            gfx_fill(&a.gfx, x, y, w, 34, 8, p.shadow, .18f);
+        if (!disabled && focused(action, id))
+            gfx_border_w(&a.gfx, x + 1, y + 1, w - 2, 32, 7, p.accent_text, .85f, 1.5f);
+    } else if (bordered || active_tint || h) {
+        unsigned bg = active_tint ? p.raised : h ? p.hover : p.surface;
+        gfx_fill(&a.gfx, x, y, w, 34, 8, bg, disabled ? .45f : 1);
+        if (down)
+            gfx_fill(&a.gfx, x, y, w, 34, 8, p.text, .09f);
+        unsigned bd = focused(action, id) ? p.accent
+                      : active_tint       ? p.accent
+                      : h                 ? p.border_strong
+                                          : p.border;
+        gfx_border_w(&a.gfx, x, y, w, 34, 8, bd, disabled ? .45f : (active_tint || focused(action, id) ? .9f : 1),
+                     focused(action, id) ? 1.5f : 1.0f);
+    }
+    unsigned fg = disabled ? p.faint : (primary ? p.accent_text : (active_tint ? p.accent : p.text));
+    int font = (primary || active_tint) ? 7 : 1;
+    draw_icon_text(label, icon, x + 10, y + 1, w - 20, 32, font, fg, fg, true);
     if (!disabled)
         target_add(x, y, w, 34, action, id, NULL);
+}
+static void button(const char *label, float x, float y, float w, int action, uint64_t id, bool primary,
+                   bool disabled) {
+    button_ex(label, ICON_NONE, x, y, w, action, id, primary, !primary, false, disabled);
 }
 static void text(const char *s, float x, float y, float w, float h, int font, unsigned color) {
     gfx_text(&a.gfx, s, x, y, w, h, font, color, false);
@@ -545,20 +629,37 @@ static void wrapped(const char *s, float x, float y, float w, float h, int font,
 static void sidebar(void) {
     Palette p = colors();
     gfx_fill(&a.gfx, 0, 0, a.side, a.height, 0, p.sidebar, 1);
-    text("Star Library", 20, 26, a.side - 32, 32, 4, p.text);
+    gfx_line(&a.gfx, a.side - 1, 0, a.side - 1, a.height, p.border, 1);
+    gfx_icon(&a.gfx, ICON_BRAND, 16, 28, 18, p.star_gold, 1.0f);
+    text("Star Library", 40, 21, a.side - 44, 32, 6, p.text);
     const char *names[] = {"星库", "画像", "发现", "设置"};
-    float ys[] = {100, 144, 188, a.height - 66};
+    const int icons[] = {ICON_LIBRARY, ICON_PROFILE, ICON_DISCOVER, ICON_SETTINGS};
+    float ys[] = {98, 140, 182, a.height - 62};
+    gfx_line(&a.gfx, 16, a.height - 76, a.side - 16, a.height - 76, p.border, 1);
     for (int i = 0; i < 4; i++) {
         bool selected = a.page == i, h = hot(ACT_NAV + i, 0) || focused(ACT_NAV + i, 0);
         if (selected || h)
-            gfx_fill(&a.gfx, 14, ys[i], a.side - 28, 36, 7, selected ? p.raised : p.hover, 1);
-        text(names[i], 28, ys[i], a.side - 56, 36, 2, selected ? p.text : p.muted);
-        target_add(14, ys[i], a.side - 28, 36, ACT_NAV + i, 0, NULL);
+            gfx_fill(&a.gfx, 12, ys[i], a.side - 24, 36, 8, selected ? p.raised : p.hover, 1);
+        if (selected) {
+            gfx_border(&a.gfx, 12, ys[i], a.side - 24, 36, 8, p.border, .9f);
+            gfx_fill(&a.gfx, 12, ys[i] + 9, 3, 18, 1.5f, p.accent, 1);
+        } else if (focused(ACT_NAV + i, 0)) {
+            gfx_border_w(&a.gfx, 12, ys[i], a.side - 24, 36, 8, p.accent, .9f, 1.5f);
+        }
+        gfx_icon(&a.gfx, icons[i], 24, ys[i] + 10.5f, 15, selected ? p.accent : (h ? p.text : p.muted), 1.0f);
+        text(names[i], 46, ys[i], a.side - 62, 36, selected ? 3 : 2,
+             selected || h ? p.text : p.muted);
+        target_add(12, ys[i], a.side - 24, 36, ACT_NAV + i, 0, NULL);
     }
 }
-static void page_header(const char *title, const char *subtitle) {
-    (void)subtitle;
-    text(title, a.side + 32, 24, a.width - a.side - 240, 36, 4, colors().text);
+static void page_header_meta(const char *title, const char *meta) {
+    Palette p = colors();
+    float x = a.side + 32;
+    text(title, x, 24, 180, 36, 4, p.text);
+    if (meta && *meta) {
+        float tw = gfx_text_width(&a.gfx, title, 4);
+        text(meta, x + tw + 12, 28, a.width - x - tw - 260, 30, 1, p.muted);
+    }
 }
 static float list_bottom(void) {
     return a.height - ((*a.notice || a.job) ? 54.0f : 20.0f);
@@ -598,19 +699,25 @@ static bool card_active(uint64_t id) {
            (a.focus_id == id && GetFocus() == a.window) ||
            (a.capture_expand && a.test_preview && a.visible_count && jnum(a.visible[0], "id") == id);
 }
-static void card_action(const char *label, float x, float y, float w, int action, uint64_t id, bool active) {
+static void format_stars(uint64_t stars, char out[48]) {
+    if (stars >= 10000)
+        sprintf_s(out, 48, "%.1fk", (double)stars / 1000.0);
+    else if (stars >= 1000)
+        sprintf_s(out, 48, "%llu,%03llu", (unsigned long long)(stars / 1000),
+                  (unsigned long long)(stars % 1000));
+    else
+        sprintf_s(out, 48, "%llu", (unsigned long long)stars);
+}
+static void card_action(const char *label, int icon, float x, float y, float w, int action, uint64_t id,
+                        bool active) {
     if (active) {
         Palette p = colors();
         bool h = hot(action, id) || focused(action, id), down = pressed(action, id);
         unsigned color = a.job ? p.faint : down ? p.text : h ? p.accent : p.text;
-        gfx_text_center(&a.gfx, label, x + 8, y + 1, w - 16, 32, 1, color);
-        if (h && !a.job) {
-            float width = gfx_text_width(&a.gfx, label, 1);
-            if (width > w - 16)
-                width = w - 16;
-            gfx_line(&a.gfx, x + (w - width) / 2, y + 28, x + (w + width) / 2, y + 28, color,
+        float span = draw_icon_text(label, icon, x + 6, y + 1, w - 12, 32, h ? 7 : 1, color, color, true);
+        if (h && !a.job && span > 0)
+            gfx_line(&a.gfx, x + (w - span) * 0.5f, y + 29, x + (w + span) * 0.5f, y + 29, color,
                      down ? 2.0f : 1.0f);
-        }
         if (!a.job)
             target_add(x, y, w, 34, action, id, NULL);
     } else {
@@ -635,25 +742,38 @@ static void repository_list(void) {
         J *r = a.visible[i];
         uint64_t id = jnum(r, "id");
         bool active = card_active(id);
-        gfx_fill(&a.gfx, cx, cy, w, CARD_HEIGHT, 10, active ? p.hover : p.surface, 1);
-        gfx_border(&a.gfx, cx, cy, w, CARD_HEIGHT, 10, p.border, active ? 1 : .65f);
+        if (a.light && !active)
+            gfx_line_a(&a.gfx, cx + 4, cy + CARD_HEIGHT, cx + w - 4, cy + CARD_HEIGHT, p.shadow, 0.08f, 1.0f,
+                       false);
+        gfx_fill(&a.gfx, cx, cy, w, CARD_HEIGHT, 12, active ? p.hover : p.surface, 1);
+        gfx_border_w(&a.gfx, cx, cy, w, CARD_HEIGHT, 12,
+                     a.selected == id ? p.accent : (active ? p.border_strong : p.border),
+                     a.selected == id || active ? 1.0f : (a.light ? 0.9f : 0.75f),
+                     a.selected == id ? 1.5f : 1.0f);
         const char *full = jstr(r, "full_name"), *slash = strchr(full, '/');
         char avatar_fallback[1024];
+        uint64_t avatar_tag = 0;
         const unsigned char *pixels =
-            avatar_pixels(jnum(r, "owner_id") ? jnum(r, "owner_id") : id, repo_avatar_url(r, avatar_fallback),
-                          a.storage.github_key && *a.storage.github_key);
-        if (pixels)
-            gfx_avatar(&a.gfx, pixels, cx + 16, cy + 18, 32);
-        else {
-            gfx_fill(&a.gfx, cx + 16, cy + 18, 32, 32, 6, p.raised, 1);
+            avatar_pixels_ex(jnum(r, "owner_id") ? jnum(r, "owner_id") : id,
+                             repo_avatar_url(r, avatar_fallback),
+                             a.storage.github_key && *a.storage.github_key, &avatar_tag);
+        if (pixels) {
+            gfx_avatar(&a.gfx, pixels, avatar_tag, cx + 16, cy + 16, 34);
+            gfx_border(&a.gfx, cx + 16, cy + 16, 34, 34, 7, p.border, 0.55f);
+        } else {
+            static const unsigned ph_bg[6] = {0x223659, 0x1e4347, 0x382e5c, 0x4f3520, 0x1f4736, 0x522836};
+            gfx_fill(&a.gfx, cx + 16, cy + 16, 34, 34, 7, a.light ? p.raised : ph_bg[id % 6], 1);
             char initial[2] = {(char)((*full >= 'a' && *full <= 'z') ? *full - 32 : *full), 0};
-            gfx_text_center(&a.gfx, initial, cx + 16, cy + 18, 32, 32, 3, p.muted);
+            gfx_text_center(&a.gfx, initial, cx + 16, cy + 16, 34, 34, 3, a.light ? p.muted : p.text);
         }
-        text(slash ? slash + 1 : full, cx + 60, cy + 13, w - 76, 28, 3, p.text);
+        text(slash ? slash + 1 : full, cx + 62, cy + 14, w - (active ? 94 : 78), 24, 3, p.text);
         char owner[320];
         sprintf_s(owner, sizeof(owner), "%.*s", slash ? (int)(slash - full) : 0, full);
-        text(owner, cx + 60, cy + 39, w - 76, 22, 0, p.faint);
-        wrapped(repo_caption(r), cx + 16, cy + 76, w - 32, 57, 1, p.muted);
+        text(owner, cx + 62, cy + 37, w - 78, 18, 0, p.faint);
+        if (active)
+            gfx_icon(&a.gfx, ICON_EXTERNAL, cx + w - 28, cy + 19, 12,
+                     hot(ACT_OPEN, id) ? p.accent : p.faint, 0.85f);
+        wrapped(repo_caption(r), cx + 16, cy + 66, w - 32, 66, 1, p.muted);
         /* The repository body never overlaps its independent action strip. */
         float body_height = active ? 145 : CARD_HEIGHT;
         float top = cy < 140 ? 140 : cy, end = cy + body_height > bottom ? bottom : cy + body_height;
@@ -661,30 +781,58 @@ static void repository_list(void) {
             target_add(cx, top, w, end - top, ACT_OPEN, id, NULL);
         float action_w = (w - 24) / (a.page == PAGE_DISCOVER ? 3 : 2);
         if (active) {
+            gfx_line_a(&a.gfx, cx + 16, cy + 146, cx + w - 16, cy + 146, p.border, 0.75f, 1.0f, false);
+            float strip_top = cy + 145 < 140 ? 140 : cy + 145;
+            float strip_end = cy + CARD_HEIGHT > bottom ? bottom : cy + CARD_HEIGHT;
+            if (strip_end > strip_top)
+                target_add(cx, strip_top, w, strip_end - strip_top, 0, id, NULL);
             J *owned = find_repo(&a.library, id);
             bool starred = owned && jbool(owned, "active");
-            card_action(starred ? "Unstar" : "Star", cx + 12, cy + 154, action_w, ACT_STAR, id, true);
-            card_action("重新概括", cx + 12 + action_w, cy + 154, action_w, ACT_SUMMARY, id, true);
-            if (a.page == PAGE_DISCOVER)
-                card_action("不感兴趣", cx + 12 + 2 * action_w, cy + 154, action_w, ACT_IGNORE, id, true);
+            card_action(starred ? "Unstar" : "Star", starred ? ICON_STAR_FILL : ICON_STAR, cx + 12,
+                        cy + 154, action_w, ACT_STAR, id, true);
+            gfx_line_a(&a.gfx, cx + 12 + action_w, cy + 163, cx + 12 + action_w, cy + 179, p.border, 0.6f,
+                       1.0f, false);
+            card_action("重新概括", ICON_SPARKLE, cx + 12 + action_w, cy + 154, action_w, ACT_SUMMARY, id,
+                        true);
+            if (a.page == PAGE_DISCOVER) {
+                gfx_line_a(&a.gfx, cx + 12 + 2 * action_w, cy + 163, cx + 12 + 2 * action_w, cy + 179,
+                           p.border, 0.6f, 1.0f, false);
+                card_action("不感兴趣", ICON_DISMISS, cx + 12 + 2 * action_w, cy + 154, action_w,
+                            ACT_IGNORE, id, true);
+            }
         } else {
-            text(jstr(r, "language"), cx + 16, cy + 158, w - 125, 26, 0, p.faint);
+            const char *lang = jstr(r, "language");
+            if (*lang) {
+                gfx_circle_fill(&a.gfx, cx + 20, cy + 171, 3.5f, language_color(lang, a.light), 1.0f);
+                text(lang, cx + 30, cy + 158, w - 140, 26, 0, p.faint);
+            }
             char count[48];
-            sprintf_s(count, sizeof(count), "%llu stars", (unsigned long long)jnum(r, "stars"));
+            format_stars(jnum(r, "stars"), count);
+            float cw = gfx_text_width(&a.gfx, count, 0);
+            if (cw > 90)
+                cw = 90;
+            gfx_icon(&a.gfx, ICON_STAR_FILL, cx + w - 16 - cw - 16, cy + 165.5f, 11, p.star_gold, 0.9f);
             gfx_text_right(&a.gfx, count, cx + w - 116, cy + 158, 100, 26, 0, p.faint);
-            card_action("", cx + 12, cy + 154, action_w, ACT_STAR, id, false);
-            card_action("", cx + 12 + action_w, cy + 154, action_w, ACT_SUMMARY, id, false);
+            card_action("", 0, cx + 12, cy + 154, action_w, ACT_STAR, id, false);
+            card_action("", 0, cx + 12 + action_w, cy + 154, action_w, ACT_SUMMARY, id, false);
             if (a.page == PAGE_DISCOVER)
-                card_action("", cx + 12 + 2 * action_w, cy + 154, action_w, ACT_IGNORE, id, false);
+                card_action("", 0, cx + 12 + 2 * action_w, cy + 154, action_w, ACT_IGNORE, id, false);
         }
     }
     gfx_unclip(&a.gfx);
     if (!a.visible_count) {
-        text("暂无项目", x + 12, 207, a.width - x - 40, 38, 4, p.text);
-        wrapped(*a.search_text || a.filter || *a.language ? "试试其他关键词或筛选条件。"
-                : a.page == PAGE_DISCOVER                 ? "更新画像后，换一批感兴趣的项目。"
-                                                          : "连接 GitHub 后同步 Stars。",
-                x + 12, 255, a.width - x - 40, 55, 2, p.muted);
+        bool filtered = *a.search_text || a.filter || *a.language;
+        float ey = 212;
+        gfx_icon(&a.gfx, filtered ? ICON_SEARCH : (a.page == PAGE_DISCOVER ? ICON_DISCOVER : ICON_LIBRARY),
+                 x + 12, ey, 34, p.faint, 0.7f);
+        text("暂无项目", x + 12, ey + 48, a.width - x - 40, 32, 4, p.text);
+        wrapped(filtered                ? "当前搜索或筛选条件下没有匹配仓库，试试调整条件。"
+                : a.page == PAGE_DISCOVER ? "更新画像后，点击右上角「换一批」发现值得关注的开源工具。"
+                                        : "连接 GitHub Token 后即可同步全部 Star 仓库。",
+                x + 12, ey + 86, a.width - x - 40, 52, 2, p.muted);
+        if (filtered)
+            button_ex("重置筛选", ICON_DISMISS, x + 12, ey + 148, 112, ACT_RESET_FILTER, 0, false, true,
+                      false, false);
     }
 }
 static bool ai_running(void) {
@@ -699,30 +847,49 @@ static const char *library_sync_label(void) {
 }
 static void library_page(void) {
     Palette p = colors();
-    char title[120];
-    sprintf_s(title, sizeof(title), "%s  ·  %zu%s", a.page == PAGE_DISCOVER ? "项目发现" : "星库",
-              a.visible_count, a.test_preview && !*a.snapshot ? "  ·  演示" : "");
-    page_header(title, "");
+    char meta[120];
+    sprintf_s(meta, sizeof(meta), "%zu 项%s", a.visible_count,
+              a.test_preview && !*a.snapshot ? "  ·  演示" : "");
+    page_header_meta(a.page == PAGE_DISCOVER ? "项目发现" : "星库", meta);
     if (a.page == PAGE_LIBRARY)
-        button(library_ai_label(), a.width - 254, 26, 110, ACT_SUMMARY, 0, false, a.job != NULL);
-    button(a.page == PAGE_DISCOVER ? (a.job && a.job->kind == JOB_DISCOVER ? "发现中…" : "换一批")
-                                   : library_sync_label(),
-           a.width - 136, 26, 104, a.page == PAGE_DISCOVER ? ACT_DISCOVER : ACT_SYNC, 0, false,
-           a.job != NULL);
-    float sw = a.width - a.side - 410;
-    if (sw > 580)
-        sw = 580;
-    gfx_fill(&a.gfx, a.side + 32, 81, sw, 38, 7, p.raised, 1);
-    target_add(a.side + 32, 81, sw, 38, 0, 0, a.search);
+        button_ex(library_ai_label(), ICON_SPARKLE, a.width - 266, 26, 120, ACT_SUMMARY, 0, false, true,
+                  false, a.job != NULL);
+    button_ex(a.page == PAGE_DISCOVER ? (a.job && a.job->kind == JOB_DISCOVER ? "发现中…" : "换一批")
+                                      : library_sync_label(),
+              a.page == PAGE_DISCOVER ? ICON_SPARKLE : ICON_SYNC, a.width - 136, 26, 104,
+              a.page == PAGE_DISCOVER ? ACT_DISCOVER : ACT_SYNC, 0, false, true, false, a.job != NULL);
+    float sw = search_bar_width();
+    bool search_focus = GetFocus() == a.search;
+    gfx_fill(&a.gfx, a.side + 32, 81, sw, 38, 8, p.input_bg, 1);
+    gfx_border_w(&a.gfx, a.side + 32, 81, sw, 38, 8, search_focus ? p.accent : p.border, 1.0f,
+                 search_focus ? 1.5f : 1.0f);
+    gfx_icon(&a.gfx, ICON_SEARCH, a.side + 44, 93, 14, search_focus ? p.accent : p.faint, 1.0f);
+    target_add(a.side + 32, 81, sw - (*a.search_text ? 34 : 0), 38, 0, 0, a.search);
+    if (*a.search_text) {
+        float cx = a.side + 32 + sw - 30;
+        bool ch = hot(ACT_CLEAR_SEARCH, 0) || focused(ACT_CLEAR_SEARCH, 0);
+        if (ch)
+            gfx_fill(&a.gfx, cx, 87, 26, 26, 6, p.hover, 1);
+        gfx_icon(&a.gfx, ICON_DISMISS, cx + 7, 94, 12, ch ? p.text : p.faint, 1.0f);
+        target_add(cx, 87, 26, 26, ACT_CLEAR_SEARCH, 0, NULL);
+    }
     if (a.page == PAGE_LIBRARY) {
         const char *filters[] = {"已 Star ▾", "待整理 ▾", "已 Unstar ▾"};
-        button(filters[a.filter], a.width - 370, 83, 110, ACT_FILTER, 0, false, false);
-        char language[164];
-        sprintf_s(language, sizeof(language), "%.120s ▾", *a.language ? a.language : "全部语言");
-        button(language, a.width - 260, 83, 110, ACT_FILTER, 1, false, false);
+        button_ex(filters[a.filter], ICON_NONE, a.width - 374, 83, 108, ACT_FILTER, 0, false, true,
+                  a.filter != 0, false);
+        char lang_buf[121], language[164];
+        const char *lang_src = *a.language ? a.language : "全部语言";
+        size_t lang_len = utf8_clamp(lang_src, 120);
+        memcpy(lang_buf, lang_src, lang_len);
+        lang_buf[lang_len] = 0;
+        sprintf_s(language, sizeof(language), "%s ▾", lang_buf);
+        button_ex(language, ICON_NONE, a.width - 258, 83, 110, ACT_FILTER, 1, false, true,
+                  *a.language != 0, false);
         const char *sorts[] = {"最近 Star ▾", "最多 Stars ▾", "最近更新 ▾", "名称排序 ▾"};
-        button(sorts[a.sort], a.width - 150, 83, 120, ACT_SORT, 0, false, false);
+        button_ex(sorts[a.sort], ICON_NONE, a.width - 140, 83, 112, ACT_SORT, 0, false, true, false, false);
     }
+    if (a.scroll > 0)
+        gfx_line(&a.gfx, a.side + 32, 134, a.width - 32, 134, p.border, 1);
     repository_list();
 }
 /* Fictional content for visual QA only; never persisted or fetched. */
@@ -735,12 +902,16 @@ static void preview_discoveries(void) {
                                          "演示项目：把本地目录显示为可展开的结构图，并按文件大小着色。",
                                          "演示项目：本地交互查看 JSON 树结构，比较两份数据的字段差异。",
                                          "演示项目：将雨声和环境音轨组合为可调整音量的背景声。"};
+    static const char *langs[] = {"C", "C++", "TypeScript", "Rust", "Go", "C#"};
+    static const unsigned star_counts[] = {2840, 4120, 1890, 3460, 1520, 2190};
     J *arr = yyjson_mut_arr(a.library.doc);
     for (int i = 0; i < 6; i++) {
         J *r = yyjson_mut_obj(a.library.doc);
         jnumber(&a.library, r, "id", 9101 + i);
         jtext(&a.library, r, "full_name", names[i]);
         jtext(&a.library, r, "description", descriptions[i]);
+        jtext(&a.library, r, "language", langs[i]);
+        jnumber(&a.library, r, "stars", star_counts[i]);
         bool adjacent = i == 2 || i == 5;
         jtext(&a.library, r, "discovery_lane", adjacent ? "adjacent" : "core");
         jtext(&a.library, r, "note", "");
@@ -750,34 +921,48 @@ static void preview_discoveries(void) {
     }
     jset(&a.library, root(&a.library), "discoveries", arr);
 }
+typedef struct {
+    uint64_t id;
+    J *repo;
+} UiRepoIdx;
+static int ui_repo_cmp(const void *one, const void *two) {
+    uint64_t x = ((const UiRepoIdx *)one)->id, y = ((const UiRepoIdx *)two)->id;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
 static void profile_page(void) {
     Palette p = colors();
-    page_header(a.test_preview && !*a.snapshot ? "兴趣画像  ·  演示" : "兴趣画像", "");
+    page_header_meta("兴趣画像", a.test_preview && !*a.snapshot ? "演示" : "");
     J *profile = jget(root(&a.library), "profile");
-    button(a.job && a.job->kind == JOB_PROFILE ? "分析中…" : "更新画像", a.width - 152, 26, 120, ACT_PROFILE,
-           1, false, a.job != NULL);
+    button_ex(a.job && a.job->kind == JOB_PROFILE ? "分析中…" : "更新画像", ICON_SPARKLE, a.width - 152, 26,
+              120, ACT_PROFILE, 1, false, true, false, a.job != NULL);
+    if (a.profile_scroll > 0)
+        gfx_line(&a.gfx, a.side + 32, 92, a.width - 32, 92, p.border, 1);
     float x = a.side + 48, w = a.width - x - 48, y = 110.0f - a.profile_scroll;
     if (w > 820)
         w = 820;
-    gfx_clip(&a.gfx, x - 12, 100, a.width - x - 20, a.height - 154);
+    gfx_clip(&a.gfx, x - 16, 96, a.width - x - 16, a.height - 150);
     if (!yyjson_mut_is_obj(profile)) {
-        text("你的收藏，藏着怎样的好奇心？", x, y, w, 38, 4, p.text);
-        wrapped("从项目用途出发，看看你反复被什么吸引。", x, y + 50, w, 60, 2, p.muted);
+        gfx_icon(&a.gfx, ICON_PROFILE, x, y + 6, 36, p.faint, 0.75f);
+        text("你的收藏，藏着怎样的好奇心？", x, y + 56, w, 36, 4, p.text);
+        wrapped("从项目用途出发，看看你反复被什么吸引。", x, y + 100, w, 60, 2, p.muted);
         a.scroll_limit = 0;
         gfx_unclip(&a.gfx);
         return;
     }
     if (!profile_current(&a.library)) {
-        text("收藏线索有变化，可更新画像。", x, y, w, 24, 0, p.muted);
-        y += 38;
+        gfx_circle_fill(&a.gfx, x + 5, y + 12, 4, p.star_gold, 1.0f);
+        text("收藏线索有变化，可更新画像。", x + 16, y, w - 16, 24, 0, p.muted);
+        y += 36;
     }
     size_t i, n;
     J *v;
     char *reflection = profile_reflection(profile);
     if (reflection) {
-        float h = gfx_text_height(&a.gfx, reflection, w, 3);
-        wrapped(reflection, x, y, w, h, 3, p.text);
-        y += h + 42;
+        float rw = w - 18.0f;
+        float h = gfx_text_height(&a.gfx, reflection, rw, 5);
+        gfx_fill(&a.gfx, x, y + 4, 3, h > 16 ? h - 10 : h, 1.5f, p.accent, 0.65f);
+        wrapped(reflection, x + 18, y, rw, h, 5, p.text);
+        y += h + 36;
         mem_free(reflection);
     }
     if (jget(profile, "classifications")) {
@@ -786,18 +971,56 @@ static void profile_page(void) {
         if (!total) {
             text("资料不足，暂不显示比例。", x, y, w, 28, 1, p.muted);
             y += 52;
-        } else
+        } else {
+            UiRepoIdx *repo_idx = NULL;
+            size_t repo_count = 0;
+            if (a.expanded_dimension >= 0 && a.expanded_dimension < 6) {
+                J *repos_arr = jget(root(&a.library), "repos");
+                repo_count = yyjson_mut_arr_size(repos_arr);
+                repo_idx = mem_alloc((repo_count ? repo_count : 1) * sizeof(*repo_idx));
+                if (repo_idx) {
+                    yyjson_mut_arr_foreach(repos_arr, i, n, v) {
+                        repo_idx[i].id = jnum(v, "id");
+                        repo_idx[i].repo = v;
+                    }
+                    if (repo_count > 1)
+                        qsort(repo_idx, repo_count, sizeof(*repo_idx), ui_repo_cmp);
+                }
+            }
             for (unsigned dim = 0; dim < 6; dim++) {
-                button(dimension_names[dim], x - 12, y, 130, ACT_DIMENSION, dim, false, false);
+                bool expanded = a.expanded_dimension == (int)dim;
+                bool dh = hot(ACT_DIMENSION, dim) || focused(ACT_DIMENSION, dim);
+                bool ddown = pressed(ACT_DIMENSION, dim);
+                if (expanded || dh)
+                    gfx_fill(&a.gfx, x - 12, y - 4, w + 24, 52, 8, dh ? p.hover : p.surface, 1);
+                if (ddown)
+                    gfx_fill(&a.gfx, x - 12, y - 4, w + 24, 52, 8, p.text, 0.08f);
+                if (focused(ACT_DIMENSION, dim))
+                    gfx_border_w(&a.gfx, x - 12, y - 4, w + 24, 52, 8, p.accent, 0.9f, 1.5f);
+                gfx_icon(&a.gfx, expanded ? ICON_CHEVRON_DOWN : ICON_CHEVRON_RIGHT, x, y + 9, 12,
+                         expanded || dh ? p.accent : p.faint, 1.0f);
+                text(dimension_names[dim], x + 20, y, 160, 30, 7,
+                     counts[dim] || expanded ? p.text : p.muted);
                 char label[100];
-                sprintf_s(label, sizeof(label), "%u%%", (counts[dim] * 100 + total / 2) / total);
-                gfx_text_right(&a.gfx, label, x + 140, y + 6, w - 140, 24, 0, p.faint);
-                target_add(x + 130, y, w - 130, 35, ACT_DIMENSION, dim, NULL);
-                gfx_fill(&a.gfx, x, y + 40, w, 3, 1, p.border, 1);
                 if (counts[dim])
-                    gfx_fill(&a.gfx, x, y + 40, w * counts[dim] / total, 3, 1, p.muted, 1);
-                y += 65;
-                if (a.expanded_dimension == (int)dim) {
+                    sprintf_s(label, sizeof(label), "%u%%  ·  %u 项",
+                              (counts[dim] * 100 + total / 2) / total, counts[dim]);
+                else
+                    strcpy_s(label, sizeof(label), "0%");
+                gfx_text_right(&a.gfx, label, x + 190, y + 3, w - 190, 24, 0,
+                               counts[dim] ? p.muted : p.faint);
+                target_add(x - 12, y - 4, w + 24, 52, ACT_DIMENSION, dim, NULL);
+                gfx_fill(&a.gfx, x, y + 34, w, 6, 3, p.raised, 1);
+                if (counts[dim]) {
+                    float fill_w = w * counts[dim] / total;
+                    if (fill_w < 6)
+                        fill_w = 6;
+                    gfx_fill(&a.gfx, x, y + 34, fill_w, 6, 3, p.accent, expanded ? 1.0f : 0.82f);
+                }
+                y += 66;
+                if (expanded) {
+                    float guide_top = y + 2;
+                    float guide_end = guide_top;
                     yyjson_mut_arr_foreach(jget(profile, "classifications"), i, n, v) {
                         if (!jbool(v, "sufficient"))
                             continue;
@@ -806,81 +1029,146 @@ static void profile_page(void) {
                         yyjson_mut_arr_foreach(jget(v, "axes"), ai, an, axis) {
                             if (jnum(axis, "dimension") != dim)
                                 continue;
-                            J *r = find_repo(&a.library, jnum(v, "id"));
-                            button(jstr(r, "full_name"), x - 12, y, w, ACT_EVIDENCE, jnum(v, "id"), false,
-                                   false);
-                            y += 36;
-                            float h = gfx_text_height(&a.gfx, jstr(axis, "reason"), w, 1);
-                            wrapped(jstr(axis, "reason"), x, y, w, h, 1, p.muted);
-                            y += h + 20;
+                            uint64_t vid = jnum(v, "id");
+                            UiRepoIdx key = {vid, NULL};
+                            UiRepoIdx *found = repo_idx && repo_count
+                                                   ? bsearch(&key, repo_idx, repo_count, sizeof(*repo_idx),
+                                                             ui_repo_cmp)
+                                                   : NULL;
+                            J *r = found ? found->repo : NULL;
+                            bool eh = hot(ACT_EVIDENCE, vid) || focused(ACT_EVIDENCE, vid);
+                            if (eh)
+                                gfx_fill(&a.gfx, x + 16, y, w - 16, 30, 6, p.hover, 1);
+                            if (focused(ACT_EVIDENCE, vid))
+                                gfx_border_w(&a.gfx, x + 16, y, w - 16, 30, 6, p.accent, 0.9f, 1.5f);
+                            text(jstr(r, "full_name"), x + 24, y + 2, w - 54, 26, 3,
+                                 eh ? p.accent : p.text);
+                            if (eh)
+                                gfx_icon(&a.gfx, ICON_EXTERNAL, x + w - 22, y + 9, 12, p.accent, 0.9f);
+                            target_add(x + 16, y, w - 16, 30, ACT_EVIDENCE, vid, NULL);
+                            y += 32;
+                            float h = gfx_text_height(&a.gfx, jstr(axis, "reason"), w - 24, 1);
+                            wrapped(jstr(axis, "reason"), x + 24, y, w - 24, h, 1, p.muted);
+                            guide_end = y + h;
+                            y += h + 18;
                         }
                     }
                     if (!counts[dim]) {
-                        text("尚无这方面的收藏线索。", x, y, w, 28, 1, p.muted);
-                        y += 40;
+                        text("尚无这方面的收藏线索。", x + 24, y, w - 24, 28, 1, p.muted);
+                        guide_end = y + 24;
+                        y += 38;
                     }
-                    y += 10;
+                    if (guide_end > guide_top)
+                        gfx_fill(&a.gfx, x + 8, guide_top, 2, guide_end - guide_top, 1, p.border_strong,
+                                 0.85f);
+                    y += 12;
                 }
             }
+            mem_free(repo_idx);
+        }
     }
     a.scroll_limit = (int)(y + a.profile_scroll + 20 - (a.height - 55));
     if (a.scroll_limit < 0)
         a.scroll_limit = 0;
+    if (a.profile_scroll > a.scroll_limit) {
+        a.profile_scroll = a.scroll_limit;
+        redraw();
+    }
     gfx_unclip(&a.gfx);
 }
 static void settings_page(void) {
     Palette p = colors();
     SettingsFrame f = settings_frame();
     float x = f.x, y = f.y, w = f.w;
-    text(a.test_preview && !*a.snapshot ? "设置  ·  演示" : "设置", x, 24, w - 120, 36, 4, p.text);
-    gfx_clip(&a.gfx, a.side + 25, 100, a.width - a.side - 50, a.height - 154);
-    text("GitHub", x, y, w - 240, 32, 4, p.text);
+    text("设置", x, 24, 120, 36, 4, p.text);
+    if (a.test_preview && !*a.snapshot) {
+        float tw = gfx_text_width(&a.gfx, "设置", 4);
+        text("演示", x + tw + 12, 28, 120, 30, 1, p.muted);
+    }
+    if (a.setting_scroll > 0)
+        gfx_line(&a.gfx, a.side + 32, 92, a.width - 32, 92, p.border, 1);
+    gfx_clip(&a.gfx, a.side + 24, 96, a.width - a.side - 48, a.height - 150);
+    text("GitHub", x, y, w - 260, 32, 4, p.text);
     char connected[200];
     bool has_connection = a.storage.github_key && *a.storage.github_key && *jstr(root(&a.library), "account");
     sprintf_s(connected, sizeof(connected), has_connection ? "已连接 @%s" : "未连接",
               jstr(root(&a.library), "account"));
-    gfx_text_right(&a.gfx, connected, x + w - 240, y, 240, 32, 1, p.muted);
+    float status_w = gfx_text_width(&a.gfx, connected, 1);
+    if (status_w > 220)
+        status_w = 220;
+    float dot_x = x + w - status_w - 14;
+    if (has_connection)
+        gfx_circle_fill(&a.gfx, dot_x, y + 16, 4.0f, p.ok, 1.0f);
+    else
+        gfx_circle_stroke(&a.gfx, dot_x, y + 16, 3.5f, p.faint, 0.85f, 1.5f);
+    gfx_text_right(&a.gfx, connected, x + w - 240, y, 240, 32, 1, has_connection ? p.text : p.muted);
     const char *labels[] = {"Token", "接口地址", "模型", "API Key"};
     float ys[] = {y + 40, y + 224, y + 292, y + 360};
     HWND entries[] = {a.ghkey, a.aiurl, a.aimodel, a.aikey};
     for (int i = 0; i < 4; i++) {
         text(labels[i], x, ys[i], w, 24, 1, p.muted);
-        gfx_fill(&a.gfx, x, ys[i] + 26, w, 38, 8, p.raised, 1);
-        if (GetFocus() == entries[i])
-            gfx_border(&a.gfx, x, ys[i] + 26, w, 38, 8, p.accent, 1);
-        if (ys[i] + 26 >= 100 && ys[i] + 64 < a.height - 72)
+        bool ef = GetFocus() == entries[i];
+        gfx_fill(&a.gfx, x, ys[i] + 26, w, 38, 8, p.input_bg, 1);
+        gfx_border_w(&a.gfx, x, ys[i] + 26, w, 38, 8, ef ? p.accent : p.border, 1.0f, ef ? 1.5f : 1.0f);
+        if (ys[i] + 26 >= 96 && ys[i] + 64 < a.height - 72)
             target_add(x, ys[i] + 26, w, 38, 0, 0, entries[i]);
     }
-    button(has_connection ? "更新连接" : "连接 GitHub", x, y + 116, 116, ACT_CONNECT, 0, true, a.job != NULL);
-    button("获取 Token", x + 128, y + 116, 108, ACT_GH_HELP, 0, false, false);
+    button_ex(has_connection ? "更新连接" : "连接 GitHub", ICON_NONE, x, y + 116, 118, ACT_CONNECT, 0, true,
+              false, false, a.job != NULL);
+    button_ex("获取 Token", ICON_EXTERNAL, x + 130, y + 116, 116, ACT_GH_HELP, 0, false, true, false, false);
     if (has_connection)
-        button("断开", x + w - 72, y + 116, 72, ACT_DISCONNECT, 0, false, a.job != NULL);
+        button_ex("断开", ICON_NONE, x + w - 76, y + 116, 76, ACT_DISCONNECT, 0, false, true, false,
+                  a.job != NULL);
     gfx_line(&a.gfx, x, y + 170, x + w, y + 170, p.border, 1);
     text("模型", x, y + 184, w, 32, 4, p.text);
-    text("AI 并发", x, y + 440, 84, 34, 1, p.muted);
+    text("AI 并发", x, y + 440, 80, 34, 1, p.muted);
+    gfx_fill(&a.gfx, x + 82, y + 439, 146, 36, 9, p.raised, 1);
+    gfx_border(&a.gfx, x + 82, y + 439, 146, 36, 9, p.border, 0.9f);
     const unsigned values[] = {1, 5, 10};
     for (int i = 0; i < 3; i++) {
         char label[8];
         sprintf_s(label, sizeof(label), "%u", values[i]);
-        if (a.concurrency == values[i])
-            gfx_fill(&a.gfx, x + 84 + i * 48, y + 440, 44, 34, 7, p.raised, 1);
-        button(label, x + 84 + i * 48, y + 440, 44, ACT_CONCURRENCY, values[i], false, a.job != NULL);
+        float sx = x + 85 + i * 47, sy = y + 441;
+        bool active_seg = a.concurrency == values[i];
+        bool sh = hot(ACT_CONCURRENCY, values[i]) || focused(ACT_CONCURRENCY, values[i]);
+        bool sdown = !a.job && pressed(ACT_CONCURRENCY, values[i]);
+        if (active_seg || sh)
+            gfx_fill(&a.gfx, sx, sy, 46, 32, 7, active_seg ? p.surface : p.hover, a.job ? .45f : 1);
+        if (sdown)
+            gfx_fill(&a.gfx, sx, sy, 46, 32, 7, p.text, .08f);
+        if (active_seg)
+            gfx_border(&a.gfx, sx, sy, 46, 32, 7, p.accent, a.job ? .45f : .9f);
+        else if (focused(ACT_CONCURRENCY, values[i]))
+            gfx_border_w(&a.gfx, sx, sy, 46, 32, 7, p.accent, .9f, 1.5f);
+        gfx_text_center(&a.gfx, label, sx, sy, 46, 32, active_seg ? 7 : 1,
+                        a.job ? p.faint : (active_seg ? p.accent : p.muted));
+        if (!a.job)
+            target_add(sx, sy, 46, 32, ACT_CONCURRENCY, values[i], NULL);
     }
-    button("测试连接", x + w - 112, y + 440, 112, ACT_AI_TEST, 0, false, a.job != NULL);
+    button_ex("测试连接", ICON_NONE, x + w - 112, y + 440, 112, ACT_AI_TEST, 0, false, true, false,
+              a.job != NULL);
     gfx_line(&a.gfx, x, y + 498, x + w, y + 498, p.border, 1);
     text("外观", x, y + 516, 100, 34, 1, p.text);
-    button(a.light ? "切换深色" : "切换浅色", x + w - 112, y + 516, 112, ACT_THEME, 0, false, a.job != NULL);
+    button_ex(a.light ? "切换深色" : "切换浅色", a.light ? ICON_MOON : ICON_SUN, x + w - 112, y + 516, 112,
+              ACT_THEME, 0, false, true, false, a.job != NULL);
+    gfx_line_a(&a.gfx, x, y + 562, x + w, y + 562, p.border, 0.55f, 1.0f, false);
     text("数据", x, y + 576, 100, 34, 1, p.text);
-    button("导出", x + w - 336, y + 576, 112, ACT_EXPORT, 0, false, a.job != NULL);
-    button("导入", x + w - 224, y + 576, 112, ACT_IMPORT, 0, false, a.job != NULL);
-    button("数据目录", x + w - 112, y + 576, 112, ACT_DIR, 0, false, false);
+    button_ex("导出", ICON_NONE, x + w - 324, y + 576, 98, ACT_EXPORT, 0, false, true, false, a.job != NULL);
+    button_ex("导入", ICON_NONE, x + w - 218, y + 576, 98, ACT_IMPORT, 0, false, true, false, a.job != NULL);
+    button_ex("数据目录", ICON_NONE, x + w - 112, y + 576, 112, ACT_DIR, 0, false, true, false, false);
+    gfx_line_a(&a.gfx, x, y + 619, x + w, y + 619, p.border, 0.55f, 1.0f, false);
     text("版本 " APP_VERSION, x, y + 630, w - 200, 34, 1, p.muted);
     if (version_newer(a.latest, APP_VERSION))
-        button("更新", x + w - 112, y + 630, 112, ACT_RELEASE, 0, false, false);
-    text("关于与许可", x, y + 684, 150, 34, 1,
-         hot(ACT_ABOUT, 0) || focused(ACT_ABOUT, 0) ? p.accent : p.muted);
-    target_add(x - 12, y + 684, 174, 34, ACT_ABOUT, 0, NULL);
-    button("★ Star me", x + w - 112, y + 684, 112, ACT_STAR_ME, 0, true, a.job != NULL);
+        button_ex("更新", ICON_NONE, x + w - 112, y + 630, 112, ACT_RELEASE, 0, false, true, true, false);
+    bool ab_hot = hot(ACT_ABOUT, 0) || focused(ACT_ABOUT, 0);
+    if (ab_hot)
+        gfx_fill(&a.gfx, x - 10, y + 684, 128, 34, 7, p.hover, 1);
+    if (focused(ACT_ABOUT, 0))
+        gfx_border_w(&a.gfx, x - 10, y + 684, 128, 34, 7, p.accent, 0.9f, 1.5f);
+    text("关于与许可", x, y + 684, 150, 34, 1, ab_hot ? p.accent : p.muted);
+    target_add(x - 10, y + 684, 128, 34, ACT_ABOUT, 0, NULL);
+    button_ex("Star me", ICON_STAR_FILL, x + w - 112, y + 684, 112, ACT_STAR_ME, 0, true, false, false,
+              a.job != NULL);
     text(a.update ? "检查更新中…" : "", x + 130, y + 630, w - 300, 34, 1, p.faint);
     gfx_unclip(&a.gfx);
 }
@@ -904,8 +1192,12 @@ static void paint_scrollbar(void) {
     if (a.thumb_height < 30)
         a.thumb_height = 30;
     a.thumb_top = a.track_top + (track - a.thumb_height) * (float)current_scroll() / (float)a.scroll_limit;
-    gfx_fill(&a.gfx, a.width - 10, a.track_top, 4, track, 2, p.border, .35f);
-    gfx_fill(&a.gfx, a.width - 10, a.thumb_top, 4, a.thumb_height, 2, p.faint, .7f);
+    bool active_sb = hot(ACT_SCROLL, 0) || a.dragging_scroll;
+    float sb_w = active_sb ? 6.0f : 4.0f;
+    float sb_x = a.width - (active_sb ? 11.0f : 10.0f);
+    gfx_fill(&a.gfx, sb_x, a.track_top, sb_w, track, sb_w * 0.5f, p.border, active_sb ? .5f : .28f);
+    gfx_fill(&a.gfx, sb_x, a.thumb_top, sb_w, a.thumb_height, sb_w * 0.5f, active_sb ? p.muted : p.faint,
+             active_sb ? .9f : .65f);
     target_add(a.width - 16, a.track_top, 16, track, ACT_SCROLL, 0, NULL);
 }
 static int settings_target_order(const void *one, const void *two) {
@@ -923,13 +1215,17 @@ static void paint(void) {
     Palette p = colors();
     a.pointer_action = a.focus_action = 0;
     a.pointer_id = a.focus_id = 0;
-    if (a.hover >= 0 && a.hover < a.target_count) {
+    HWND focus_child = NULL;
+    bool had_hover = a.hover >= 0 && a.hover < a.target_count;
+    bool had_focus = a.focus >= 0 && a.focus < a.target_count;
+    if (had_hover) {
         a.pointer_action = a.targets[a.hover].action;
         a.pointer_id = a.targets[a.hover].id;
     }
-    if (a.focus >= 0 && a.focus < a.target_count) {
+    if (had_focus) {
         a.focus_action = a.targets[a.focus].action;
         a.focus_id = a.targets[a.focus].id;
+        focus_child = a.targets[a.focus].child;
     }
     a.target_count = 0;
     a.scroll_limit = 0;
@@ -943,17 +1239,55 @@ static void paint(void) {
         library_page();
     paint_scrollbar();
     if (*a.notice || a.job) {
-        gfx_fill(&a.gfx, a.side, a.height - 43, a.width - a.side, 43, 0, p.bg, 1);
-        gfx_line(&a.gfx, a.side + 32, a.height - 44, a.width - 32, a.height - 44, p.border, 1);
-        gfx_text_w(&a.gfx, a.notice, a.side + 32, a.height - 40, a.width - a.side - (a.job ? 160 : 64), 34, 0,
-                   p.muted, false);
+        gfx_fill(&a.gfx, a.side, a.height - 44, a.width - a.side, 44, 0, p.sidebar, 1);
+        gfx_line(&a.gfx, a.side, a.height - 44, a.width, a.height - 44, p.border, 1);
+        float nx = a.side + 32;
+        if (a.job) {
+            gfx_circle_fill(&a.gfx, nx + 4, a.height - 22, 4, p.accent, 1.0f);
+            nx += 16;
+        }
+        gfx_text_w(&a.gfx, a.notice, nx, a.height - 40, a.width - nx - (a.job ? 160 : 32), 34, 0, p.muted,
+                   false);
         if (a.job)
-            button("取消任务", a.width - 136, a.height - 39, 104, ACT_CANCEL, 0, false,
-                   a.job->kind == JOB_STAR || a.job->kind == JOB_SUPPORT);
+            button_ex("取消任务", ICON_DISMISS, a.width - 136, a.height - 39, 104, ACT_CANCEL, 0, false, true,
+                      false, a.job->kind == JOB_STAR || a.job->kind == JOB_SUPPORT);
     }
     if (a.page == PAGE_SETTINGS)
         qsort(a.targets, a.target_count, sizeof(Target), settings_target_order);
-    gfx_end(&a.gfx);
+    if (had_hover) {
+        a.hover = -1;
+        for (int i = 0; i < a.target_count; i++)
+            if (!a.targets[i].mouse_hidden && a.targets[i].action == a.pointer_action &&
+                a.targets[i].id == a.pointer_id) {
+                a.hover = i;
+                break;
+            }
+    }
+    if (had_focus) {
+        a.focus = -1;
+        for (int i = 0; i < a.target_count; i++)
+            if (focus_child ? (a.targets[i].child == focus_child)
+                            : (!a.targets[i].child && a.targets[i].action == a.focus_action &&
+                               a.targets[i].id == a.focus_id)) {
+                a.focus = i;
+                break;
+            }
+    }
+    if (!gfx_end(&a.gfx))
+        redraw();
+}
+static void apply_theme_ui(void) {
+    Palette p = colors();
+    if (a.input_brush)
+        DeleteObject(a.input_brush);
+    a.input_brush =
+        CreateSolidBrush(RGB((p.input_bg >> 16) & 255, (p.input_bg >> 8) & 255, p.input_bg & 255));
+    BOOL dark = !a.light;
+    DwmSetWindowAttribute(a.window, 20, &dark, sizeof(dark));
+    HWND themed[] = {a.search, a.ghkey, a.aiurl, a.aimodel, a.aikey};
+    for (int i = 0; i < 5; i++)
+        SetWindowTheme(themed[i], a.light ? L"Explorer" : L"DarkMode_Explorer", NULL);
+    RedrawWindow(a.window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 static bool save_settings(void) {
     char *url = edit_text(a.aiurl), *model = edit_text(a.aimodel), *key = edit_text(a.aikey);
@@ -989,11 +1323,12 @@ static bool save_settings(void) {
     jtext(&next, s, "ai_model", model);
     jnumber(&next, s, "ai_concurrency", a.concurrency);
     library_touch(&next);
-    ok = storage_commit(&a.storage, &next, &a.library, a.storage.github_key, key, e);
+    ok = storage_commit(&a.storage, &next, a.storage.github_key, key, e);
     if (ok) {
         library_free(&a.library);
         a.library = next;
         memset(&next, 0, sizeof(next));
+        drop_library_views();
         a.settings_dirty = false;
         KillTimer(a.window, 5);
         if (GetFocus() != a.aiurl)
@@ -1034,6 +1369,11 @@ static void start_job(int kind, uint64_t repo_id, bool desired) {
     j->ai_key = str_copy(a.storage.ai_key);
     j->notify = a.window;
     j->cancel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!j->cancel || !j->github_key || !j->ai_key) {
+        job_destroy(j);
+        notice("无法分配任务资源。", true);
+        return;
+    }
     j->kind = kind;
     j->repo_id = repo_id;
     j->discovery_summary = kind == JOB_SUMMARY && a.page == PAGE_DISCOVER;
@@ -1074,7 +1414,12 @@ static void open_repo(uint64_t id) {
     }
 }
 static void file_dialog(bool importing) {
-    wchar_t file[32768] = L"star-library.backup.json";
+    wchar_t *file = mem_alloc(32768u * sizeof(wchar_t));
+    if (!file) {
+        notice("内存不足。", true);
+        return;
+    }
+    wcscpy_s(file, 32768, L"star-library.backup.json");
     OPENFILENAMEW of = {0};
     of.lStructSize = sizeof(of);
     of.hwndOwner = a.window;
@@ -1084,8 +1429,10 @@ static void file_dialog(bool importing) {
     of.lpstrDefExt = L"json";
     of.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
                (importing ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
-    if (importing ? !GetOpenFileNameW(&of) : !GetSaveFileNameW(&of))
+    if (importing ? !GetOpenFileNameW(&of) : !GetSaveFileNameW(&of)) {
+        mem_free(file);
         return;
+    }
     if (!importing) {
         size_t n;
         char *json = library_json(&a.library, &n);
@@ -1094,10 +1441,12 @@ static void file_dialog(bool importing) {
         else
             notice("导出失败，请检查目标目录。", true);
         free(json);
+        mem_free(file);
         return;
     }
     size_t n;
     char *json = file_read(file, &n), e[1024] = {0};
+    mem_free(file);
     Library candidate = {0};
     if (!json || !library_parse(&candidate, json, n, e)) {
         notice(*e ? e : "无法读取导入文件。", true);
@@ -1112,6 +1461,8 @@ static void file_dialog(bool importing) {
         library_free(&candidate);
         return;
     }
+    char old_account[160] = {0};
+    error_set(old_account, sizeof(old_account), jstr(root(&a.library), "account"));
     Library old = a.library;
     a.library = candidate;
     if (!save_library()) {
@@ -1120,11 +1471,28 @@ static void file_dialog(bool importing) {
         return;
     }
     library_free(&old);
+    a.light = jbool(jget(root(&a.library), "settings"), "light");
+    apply_theme_ui();
+    set_settings_edits();
     a.selected = 0;
-
+    a.expanded_dimension = -1;
+    a.scroll = a.profile_scroll = a.setting_scroll = 0;
+    a.filter = a.sort = 0;
+    a.language[0] = 0;
+    a.search_text[0] = 0;
+    edit_set(a.search, "");
+    a.hover = a.focus = -1;
+    a.hovered_card = 0;
+    memset(a.lists, 0, sizeof(a.lists));
+    clear_filters();
     rebuild_visible();
     layout();
-    notice("数据已导入。", false);
+    const char *new_account = jstr(root(&a.library), "account");
+    if (*old_account && *new_account && _stricmp(old_account, new_account) && a.storage.github_key &&
+        *a.storage.github_key)
+        notice("数据已导入；账号已变化，请在设置中重新连接 GitHub。", true);
+    else
+        notice("数据已导入。", false);
 }
 static void feedback(uint64_t id, const char *state) {
     if (strcmp(state, "ignored"))
@@ -1232,6 +1600,10 @@ static bool summary_confirm(unsigned count) {
     int result = IDCANCEL;
     return SUCCEEDED(TaskDialogIndirect(&config, &result, NULL, NULL)) && result == IDYES;
 }
+static int lang_compare(const void *one, const void *two) {
+    const char *l = *(const char *const *)one, *r = *(const char *const *)two;
+    return _stricmp(l, r);
+}
 static void filter_menu(bool language) {
     HMENU menu = CreatePopupMenu();
     if (language) {
@@ -1239,7 +1611,10 @@ static void filter_menu(bool language) {
         AppendMenuW(menu, MF_STRING | (!*a.language ? MF_CHECKED : 0), 1, L"全部语言");
         J *r;
         size_t i, n;
+        bool want_active = a.filter != 2;
         yyjson_mut_arr_foreach(jget(root(&a.library), "repos"), i, n, r) {
+            if (jbool(r, "active") != want_active)
+                continue;
             const char *s = jstr(r, "language");
             if (!*s)
                 continue;
@@ -1249,14 +1624,24 @@ static void filter_menu(bool language) {
                     found = true;
             if (found || a.lang_count >= 80)
                 continue;
-            char **p = mem_resize(a.lang_filters, (a.lang_count + 1) * sizeof(char *));
-            if (!p)
+            char *copied = str_copy(s);
+            char **p = copied ? mem_resize(a.lang_filters, (a.lang_count + 1) * sizeof(char *)) : NULL;
+            if (!p) {
+                mem_free(copied);
                 break;
+            }
             a.lang_filters = p;
-            a.lang_filters[a.lang_count++] = str_copy(s);
-            wchar_t *w = wide(s);
-            AppendMenuW(menu, MF_STRING | (!strcmp(s, a.language) ? MF_CHECKED : 0), a.lang_count + 1, w);
-            mem_free(w);
+            a.lang_filters[a.lang_count++] = copied;
+        }
+        if (a.lang_count > 1)
+            qsort(a.lang_filters, (size_t)a.lang_count, sizeof(char *), lang_compare);
+        for (int k = 0; k < a.lang_count; k++) {
+            wchar_t *w = wide(a.lang_filters[k]);
+            if (w) {
+                AppendMenuW(menu, MF_STRING | (!strcmp(a.lang_filters[k], a.language) ? MF_CHECKED : 0),
+                            (UINT_PTR)k + 2, w);
+                mem_free(w);
+            }
         }
     } else {
         AppendMenuW(menu, MF_STRING, 1, L"已 Star");
@@ -1328,7 +1713,7 @@ static void perform(int action, uint64_t id) {
     case ACT_DISCONNECT: {
         update_cleanup();
         char e[1024] = {0};
-        if (storage_commit(&a.storage, &a.library, &a.library, "", a.storage.ai_key, e)) {
+        if (storage_commit(&a.storage, &a.library, "", a.storage.ai_key, e)) {
             edit_set(a.ghkey, "");
             notice("已断开 GitHub。", false);
             redraw();
@@ -1388,19 +1773,25 @@ static void perform(int action, uint64_t id) {
             file_dialog(true);
         break;
     case ACT_THEME: {
-        a.light = !a.light;
-        jboolean(&a.library, jget(root(&a.library), "settings"), "light", a.light);
-        save_library();
-        Palette p = colors();
-        if (a.input_brush)
-            DeleteObject(a.input_brush);
-        a.input_brush = CreateSolidBrush(RGB((p.raised >> 16) & 255, (p.raised >> 8) & 255, p.raised & 255));
-        BOOL dark = !a.light;
-        DwmSetWindowAttribute(a.window, 20, &dark, sizeof(dark));
-        HWND themed[] = {a.search, a.ghkey, a.aiurl, a.aimodel, a.aikey};
-        for (int i = 0; i < 5; i++)
-            SetWindowTheme(themed[i], a.light ? L"Explorer" : L"DarkMode_Explorer", NULL);
-        RedrawWindow(a.window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        Library next = {0};
+        char e[1024] = {0};
+        bool next_light = !a.light;
+        if (!library_clone(&next, &a.library)) {
+            notice("内存不足。", true);
+            break;
+        }
+        jboolean(&next, jget(root(&next), "settings"), "light", next_light);
+        library_touch(&next);
+        if (!storage_save(&a.storage, &next, e)) {
+            library_free(&next);
+            notice(*e ? e : "主题设置未保存。", true);
+            break;
+        }
+        library_free(&a.library);
+        a.library = next;
+        drop_library_views();
+        a.light = next_light;
+        apply_theme_ui();
         break;
     }
     case ACT_FILTER:
@@ -1439,8 +1830,11 @@ static void perform(int action, uint64_t id) {
             HRSRC resource = FindResourceW(a.instance, MAKEINTRESOURCEW(2 + i), RT_RCDATA);
             if (resource) {
                 HGLOBAL data = LoadResource(a.instance, resource);
-                buf_add(&about, titles[i]);
-                buf_addn(&about, LockResource(data), SizeofResource(a.instance, resource));
+                const void *bytes = data ? LockResource(data) : NULL;
+                if (bytes) {
+                    buf_add(&about, titles[i]);
+                    buf_addn(&about, bytes, SizeofResource(a.instance, resource));
+                }
             }
         }
         wchar_t *body = wide(about.data ? about.data : "");
@@ -1451,6 +1845,23 @@ static void perform(int action, uint64_t id) {
     }
     case ACT_DIR:
         ShellExecuteW(a.window, L"open", a.storage.dir, NULL, NULL, SW_SHOWNORMAL);
+        break;
+    case ACT_CLEAR_SEARCH:
+        a.search_text[0] = 0;
+        edit_set(a.search, "");
+        a.scroll = 0;
+        a.hover = a.focus = -1;
+        rebuild_visible();
+        SetFocus(a.search);
+        break;
+    case ACT_RESET_FILTER:
+        a.search_text[0] = 0;
+        edit_set(a.search, "");
+        a.filter = 0;
+        a.language[0] = 0;
+        a.scroll = 0;
+        a.hover = a.focus = -1;
+        rebuild_visible();
         break;
     }
 }
@@ -1481,7 +1892,9 @@ static void capture_window(const wchar_t *path) {
     RECT r;
     GetClientRect(a.window, &r);
     int w = r.right, h = r.bottom;
-    HDC screen = GetDC(a.window), dc = CreateCompatibleDC(screen);
+    if (w <= 0 || h <= 0)
+        return;
+    HDC screen = GetDC(a.window), dc = screen ? CreateCompatibleDC(screen) : NULL;
     BITMAPINFO bi = {0};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w;
@@ -1489,18 +1902,28 @@ static void capture_window(const wchar_t *path) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    void *bits;
-    HBITMAP bitmap = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    void *bits = NULL;
+    HBITMAP bitmap = dc ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    if (!screen || !dc || !bitmap || !bits) {
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (dc)
+            DeleteDC(dc);
+        if (screen)
+            ReleaseDC(a.window, screen);
+        return;
+    }
     HGDIOBJ old = SelectObject(dc, bitmap);
     /* Render the same native UI into a DIB; the desktop compositor can discard
        occluded HWND contents, making PrintWindow return an all-white image. */
     Graphics live = a.gfx;
-    a.gfx.target = a.gfx.brush = a.gfx.gradient = NULL;
+    a.gfx.target = a.gfx.brush = NULL;
+    memset(a.gfx.bitmaps, 0, sizeof(a.gfx.bitmaps));
     if (gfx_dc_target(&a.gfx, dc, &r, a.dpi)) {
         paint();
         HWND inputs[] = {a.search, a.ghkey, a.aiurl, a.aimodel, a.aikey};
         for (int i = 0; i < 5; i++) {
-            if (!IsWindowVisible(inputs[i]))
+            if (!(GetWindowLongW(inputs[i], GWL_STYLE) & WS_VISIBLE))
                 continue;
             RECT entry;
             GetWindowRect(inputs[i], &entry);
@@ -1515,14 +1938,18 @@ static void capture_window(const wchar_t *path) {
         BitBlt(dc, 0, 0, w, h, screen, 0, 0, SRCCOPY);
     gfx_target_free(&a.gfx);
     a.gfx = live;
+    size_t pixel_bytes = (size_t)w * (size_t)h * 4u;
+    unsigned char *px_bytes = (unsigned char *)bits;
+    for (size_t k = 3; k < pixel_bytes; k += 4)
+        px_bytes[k] = 255;
     BITMAPFILEHEADER header = {0};
     header.bfType = 0x4d42;
     header.bfOffBits = sizeof(header) + sizeof(BITMAPINFOHEADER);
-    header.bfSize = header.bfOffBits + w * h * 4;
+    header.bfSize = (DWORD)(header.bfOffBits + pixel_bytes);
     Buffer b = {0};
     buf_addn(&b, (const char *)&header, sizeof(header));
     buf_addn(&b, (const char *)&bi.bmiHeader, sizeof(BITMAPINFOHEADER));
-    buf_addn(&b, bits, (size_t)w * h * 4);
+    buf_addn(&b, bits, pixel_bytes);
     file_write(path, b.data, b.len);
     buf_drop(&b);
     SelectObject(dc, old);
@@ -1551,7 +1978,7 @@ static void scroll_by(int delta) {
         a.focus = a.hover = -1;
         a.hovered_card = 0;
         a.scroll += delta;
-        rebuild_visible();
+        clamp_scroll();
     }
     redraw();
 }
@@ -1571,6 +1998,11 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
                 a.tip_text = wide(repo_caption(lookup_repo(a.targets[index].id)));
             else if (index >= 0 && a.targets[index].action == ACT_SUMMARY && !a.targets[index].id)
                 a.tip_text = wide("整理全部已 Star 项目，不受搜索或筛选影响；可选择增量补齐或全量重做。");
+            else if (index >= 0 && a.targets[index].action >= ACT_NAV &&
+                     a.targets[index].action < ACT_NAV + 4) {
+                const char *hints[] = {"星库 (Ctrl+1)", "画像 (Ctrl+2)", "发现 (Ctrl+3)", "设置 (Ctrl+4)"};
+                a.tip_text = wide(hints[a.targets[index].action - ACT_NAV]);
+            }
             info->lpszText = a.tip_text ? a.tip_text : L"";
             return 0;
         }
@@ -1583,7 +2015,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         gfx_resize(&a.gfx, LOWORD(lp), HIWORD(lp));
         layout();
-        rebuild_visible();
+        clamp_scroll();
+        redraw();
         return 0;
     case WM_DPICHANGED:
         a.dpi = HIWORD(wp);
@@ -1637,6 +2070,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         int h = hit(GET_X_LPARAM(lp) * 96.0f / a.dpi, GET_Y_LPARAM(lp) * 96.0f / a.dpi);
         if (h != a.hover) {
             a.hover = h;
+            SendMessageW(a.tooltip, TTM_POP, 0, 0);
             redraw();
         }
         TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, window, 0};
@@ -1752,7 +2186,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         Palette p = colors();
         HDC dc = (HDC)wp;
         SetTextColor(dc, RGB((p.text >> 16) & 255, (p.text >> 8) & 255, p.text & 255));
-        SetBkColor(dc, RGB((p.raised >> 16) & 255, (p.raised >> 8) & 255, p.raised & 255));
+        SetBkColor(dc, RGB((p.input_bg >> 16) & 255, (p.input_bg >> 8) & 255, p.input_bg & 255));
         return (LRESULT)a.input_brush;
     }
     case WM_KEYDOWN:
@@ -1784,6 +2218,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
             scroll_by(-450);
             return 0;
         }
+        if (wp == VK_HOME) {
+            scroll_by(-current_scroll());
+            return 0;
+        }
+        if (wp == VK_END) {
+            scroll_by(a.scroll_limit - current_scroll());
+            return 0;
+        }
         break;
     case WM_AVATAR:
         redraw();
@@ -1797,7 +2239,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
             error_set(j->error, sizeof(j->error), "任务已取消或资料已变化。");
             return FALSE;
         }
-        if (!library_clone(&next, &j->library) || !storage_save(&a.storage, &next, e)) {
+        if (!storage_save(&a.storage, &j->library, e) || !library_clone(&next, &j->library)) {
             library_free(&next);
             error_set(j->error, sizeof(j->error), *e ? e : "保存失败。");
             return FALSE;
@@ -1806,8 +2248,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         a.library = next;
         j->base_revision = a.library.revision;
         a.hover = a.focus = -1;
-        rebuild_visible();
-        redraw();
+        if (a.page == PAGE_LIBRARY || a.page == PAGE_DISCOVER)
+            rebuild_visible();
+        else {
+            drop_library_views();
+            redraw();
+        }
         return TRUE;
     }
     case WM_PROGRESS: {
@@ -1837,9 +2283,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
                 notice("AI 连接测试通过。", false);
             else {
                 char e[1024] = {0};
-                bool saved = j->kind == JOB_GH_CONNECT ? storage_commit(&a.storage, &j->library, &a.library,
-                                                                        j->github_key, a.storage.ai_key, e)
-                                                       : storage_save(&a.storage, &j->library, e);
+                bool saved = j->kind == JOB_GH_CONNECT
+                                 ? storage_commit(&a.storage, &j->library, j->github_key, a.storage.ai_key, e)
+                                 : storage_save(&a.storage, &j->library, e);
                 if (saved) {
                     library_free(&a.library);
                     a.library = j->library;
@@ -1850,6 +2296,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
                         a.update_checked = 0;
                         edit_set(a.ghkey, "");
                         notice("GitHub 已连接。", false);
+                        if (a.page == PAGE_SETTINGS)
+                            update_start();
                     } else if (kind == JOB_PROFILE) {
                         char message[160];
                         if (j->retry_count)
@@ -1882,7 +2330,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (kind != JOB_SUMMARY)
             a.selected = 0;
-
+        a.hover = a.focus = -1;
         rebuild_visible();
         layout();
         if (a.close_after_job)
@@ -1890,8 +2338,6 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_TIMER:
-        if (wp == 6 && a.page == PAGE_SETTINGS)
-            update_start();
         if (wp == 5) {
             KillTimer(window, 5);
             if (a.settings_dirty && !a.job)
@@ -1912,10 +2358,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
             run_ui_tests();
             PostMessageW(window, WM_CLOSE, 0, 0);
         }
-        if (wp == 1 && a.notice_until && GetTickCount64() > a.notice_until) {
-            a.notice[0] = 0;
-            a.notice_until = 0;
-            redraw();
+        if (wp == 1) {
+            KillTimer(window, 1);
+            if (a.notice_until && GetTickCount64() + 100 >= a.notice_until) {
+                a.notice[0] = 0;
+                a.notice_until = 0;
+                redraw();
+            } else if (a.notice_until) {
+                SetTimer(window, 1, (UINT)(a.notice_until - GetTickCount64() + 50), NULL);
+            }
         }
         if (wp == 2) {
             KillTimer(window, 2);
@@ -1942,6 +2393,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CLOSE:
         if (a.job) {
+            if (a.close_after_job)
+                return 0;
             const wchar_t *question = a.job->kind == JOB_STAR || a.job->kind == JOB_SUPPORT
                                           ? L"GitHub Star 写入尚未完成。等待操作返回后退出？"
                                           : L"后台任务尚未完成。请求取消并在任务返回后退出？";
@@ -1956,11 +2409,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
         }
+        if (GetFocus() == a.aiurl)
+            SetFocus(window);
         if (!flush_settings())
             return 0;
         DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        edit_set(a.ghkey, "");
+        edit_set(a.aikey, "");
         update_cleanup();
         PostQuitMessage(0);
         return 0;
@@ -1990,12 +2447,17 @@ static void keyboard_tab(bool reverse) {
     if (!a.target_count)
         return;
     int next = current;
+    bool found = false;
     for (int tries = 0; tries < a.target_count; tries++) {
         next = reverse ? (next <= 0 ? a.target_count - 1 : next - 1) : (next + 1) % a.target_count;
         HWND child = a.targets[next].child;
-        if ((!child && a.targets[next].action) || (child && IsWindowEnabled(child) && IsWindowVisible(child)))
+        if ((!child && a.targets[next].action) || (child && IsWindowEnabled(child) && IsWindowVisible(child))) {
+            found = true;
             break;
+        }
     }
+    if (!found)
+        return;
     a.focus = next;
     Target *t = &a.targets[next];
     if (t->child)
@@ -2004,10 +2466,9 @@ static void keyboard_tab(bool reverse) {
         SetFocus(a.window);
     redraw();
 }
-static void parse_args(const wchar_t *command, wchar_t *data_dir) {
+static void parse_args(wchar_t *data_dir) {
     int n;
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &n);
-    (void)command;
     for (int i = 1; i < n; i++) {
         if (!wcscmp(args[i], L"--data-dir") && i + 1 < n)
             wcscpy_s(data_dir, 32768, args[++i]);
@@ -2049,26 +2510,38 @@ static void parse_args(const wchar_t *command, wchar_t *data_dir) {
     LocalFree(args);
 }
 int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
-    wchar_t data_dir[32768] = {0};
+    (void)command;
+    wchar_t *data_dir = mem_alloc(32768u * sizeof(wchar_t));
+    if (!data_dir)
+        return 1;
     char e[1024] = {0};
     a.instance = instance;
     a.focus = a.hover = -1;
     a.expanded_dimension = -1;
     a.capture_w = 1280;
     a.capture_h = 820;
-    parse_args(command, data_dir);
+    parse_args(data_dir);
     if (a.test_preview && !*data_dir) {
-        wchar_t temporary[32768];
-        if (!GetTempPathW(32768, temporary))
+        wchar_t *temporary = mem_alloc(32768u * sizeof(wchar_t));
+        if (!temporary || !GetTempPathW(32768, temporary)) {
+            mem_free(temporary);
+            mem_free(data_dir);
             return 1;
-        swprintf_s(data_dir, 32768, L"%sStarLibrary-preview-%lu", temporary, GetCurrentProcessId());
+        }
+        _snwprintf_s(data_dir, 32768, _TRUNCATE, L"%sStarLibrary-preview-%lu", temporary,
+                     GetCurrentProcessId());
+        mem_free(temporary);
+        a.temp_preview_dir = true;
     }
     bool arg_light = a.light;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     a.dpi = GetDpiForSystem();
-    if (!storage_init(&a.storage, data_dir, e))
+    if (!storage_init(&a.storage, data_dir, e)) {
+        mem_free(data_dir);
         goto failed;
+    }
+    mem_free(data_dir);
     if (a.test_preview) {
         a.storage.demo = true;
         if (*a.snapshot) {
@@ -2098,9 +2571,22 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
         swprintf_s(name, 128, L"Local\\StarLibrary.%08lx", hash);
         a.mutex = CreateMutexW(NULL, TRUE, name);
         if (!a.mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-            MessageBoxW(NULL, L"这个数据目录已有 Star Library 正在运行，请切换到已有窗口。", APP_NAME, MB_OK);
+            if (a.mutex) {
+                CloseHandle(a.mutex);
+                a.mutex = NULL;
+            }
+            HWND existing = FindWindowW(L"StarLibrary.Native", NULL);
+            if (existing) {
+                if (IsIconic(existing))
+                    ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            } else {
+                MessageBoxW(NULL, L"这个数据目录已有 Star Library 正在运行，请切换到已有窗口。", APP_NAME,
+                            MB_OK);
+            }
             goto cleanup;
         }
+        a.owns_mutex = true;
         if (!storage_load(&a.storage, &a.library, e))
             goto failed;
         storage_keys_load(&a.storage);
@@ -2149,7 +2635,7 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
         jset(&a.library, p, "narrative", jclone(&a.library, jget(values, "narrative")));
         jset(&a.library, p, "classifications", jclone(&a.library, jget(values, "classifications")));
         char stamp[17];
-        profile_fingerprint(&a.library, false, stamp);
+        profile_fingerprint(&a.library, stamp);
         jtext(&a.library, p, "source_stamp", stamp);
         jnumber(&a.library, p, "source_version", 2);
         jtext(&a.library, p, "narrative_style", PROFILE_STYLE);
@@ -2172,7 +2658,8 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
             a.selected = a.page == PAGE_DISCOVER ? 9101 : 1001;
     }
     Palette p = colors();
-    a.input_brush = CreateSolidBrush(RGB((p.raised >> 16) & 255, (p.raised >> 8) & 255, p.raised & 255));
+    a.input_brush =
+        CreateSolidBrush(RGB((p.input_bg >> 16) & 255, (p.input_bg >> 8) & 255, p.input_bg & 255));
     a.font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     WNDCLASSEXW wc = {0};
@@ -2181,8 +2668,14 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
     wc.lpfnWndProc = window_proc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-    wc.hIconSm = wc.hIcon;
+    wc.hIcon = LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                          GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    if (!wc.hIcon)
+        wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                            GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!wc.hIconSm)
+        wc.hIconSm = wc.hIcon;
     wc.lpszClassName = L"StarLibrary.Native";
     RegisterClassExW(&wc);
     RECT wr = {0, 0, MulDiv(a.capture_w, a.dpi, 96), MulDiv(a.capture_h, a.dpi, 96)};
@@ -2228,9 +2721,10 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
         paint(); /* Queue cached avatars before the delayed capture, including hidden windows. */
     if (a.storage.recovered)
         notice("已恢复本地星库；旧文件和备份已保留。", true);
-    SetTimer(a.window, 1, 1000, NULL);
-    if (!a.test_preview)
-        SetTimer(a.window, 6, 2000, NULL);
+    else if (a.storage.keys_unreadable)
+        notice("加密凭据无法读取（可能更换了设备或账户），请在设置中重新连接。", true);
+    if (!a.test_preview && a.page == PAGE_SETTINGS)
+        update_start();
     if (*a.capture)
         SetTimer(a.window, 2, 1200, NULL);
     if (*a.ui_test_report)
@@ -2258,7 +2752,7 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
                 continue;
             }
             if (ctrl && msg.wParam == 'S') {
-                if (a.page == PAGE_SETTINGS && a.settings_dirty)
+                if (a.page == PAGE_SETTINGS && a.settings_dirty && !a.job)
                     save_settings();
                 continue;
             }
@@ -2267,7 +2761,8 @@ int ui_run(HINSTANCE instance, int show, const wchar_t *command) {
                 continue;
             }
             if (msg.wParam == VK_F5) {
-                start_job(a.page == PAGE_DISCOVER ? JOB_DISCOVER : JOB_SYNC, 0, false);
+                if ((a.page == PAGE_LIBRARY || a.page == PAGE_DISCOVER) && GetFocus() == a.window)
+                    start_job(a.page == PAGE_DISCOVER ? JOB_DISCOVER : JOB_SYNC, 0, false);
                 continue;
             }
             if (msg.wParam == VK_ESCAPE)
@@ -2292,388 +2787,31 @@ failed: {
     mem_free(w);
 }
 cleanup:
+    avatars_free();
+    http_cleanup();
+    mem_free(a.tip_text);
     clear_filters();
     mem_free(a.visible);
     gfx_free(&a.gfx);
     library_free(&a.library);
     secure_free(a.storage.github_key);
     secure_free(a.storage.ai_key);
+    if (a.temp_preview_dir && *a.storage.dir)
+        RemoveDirectoryW(a.storage.dir);
     if (a.font)
         DeleteObject(a.font);
     if (a.input_brush)
         DeleteObject(a.input_brush);
     if (a.mutex) {
-        ReleaseMutex(a.mutex);
+        if (a.owns_mutex)
+            ReleaseMutex(a.mutex);
         CloseHandle(a.mutex);
     }
     CoUninitialize();
     return *e ? 1 : a.ui_failures ? 2 : 0;
 }
 #ifdef STAR_UI_CHECKS
-static void ui_check(Buffer *report, const char *label, bool ok) {
-    buf_add(report, ok ? "PASS " : "FAIL ");
-    buf_add(report, label);
-    buf_add(report, "\n");
-    if (!ok)
-        a.ui_failures++;
-}
-static int target_index(int action, uint64_t id) {
-    for (int i = 0; i < a.target_count; i++)
-        if (a.targets[i].action == action && a.targets[i].id == id)
-            return i;
-    return -1;
-}
-static void run_ui_tests(void) {
-    Buffer report = {0};
-    set_page(PAGE_LIBRARY);
-    paint();
-    ui_check(&report, "native window renders", IsWindow(a.window) && a.gfx.target != NULL);
-    wchar_t render_path[32768];
-    swprintf_s(render_path, 32768, L"%s.bmp", a.ui_test_report);
-    capture_window(render_path);
-    size_t render_size = 0;
-    char *render_bytes = file_read(render_path, &render_size);
-    unsigned expected_sidebar = colors().sidebar;
-    size_t sample = 54 + ((size_t)8 * (size_t)(a.width * a.dpi / 96) + 8) * 4;
-    bool pixels_valid = render_bytes && render_size > sample + 3 &&
-                        (unsigned char)render_bytes[sample] == (expected_sidebar & 255) &&
-                        (unsigned char)render_bytes[sample + 1] == ((expected_sidebar >> 8) & 255) &&
-                        (unsigned char)render_bytes[sample + 2] == ((expected_sidebar >> 16) & 255);
-    ui_check(&report, "native capture contains rendered pixels without compositor contents", pixels_valid);
-    mem_free(render_bytes);
-    ui_check(&report, "command centering never leaks into content text",
-             COM_CALL(a.gfx.formats[1], 11, int(STDMETHODCALLTYPE *)(void *))(a.gfx.formats[1]) == 0);
-    ui_check(&report, "narrow sidebar", a.side == 144);
-    ui_check(&report, "responsive three-column grid", card_columns() == 3 && card_width() >= 300);
-    ui_check(&report, "five isolated demo cards", a.visible_count == 5 && a.storage.demo);
-    ui_check(&report, "batch AI action", target_index(ACT_SUMMARY, 0) >= 0);
-    HMENU summary_menu = summary_menu_create();
-    wchar_t menu_text[96];
-    GetMenuStringW(summary_menu, 1, menu_text, 96, MF_BYCOMMAND);
-    ui_check(&report, "summary menu exposes incremental and full counts",
-             GetMenuItemCount(summary_menu) == 2 && wcsstr(menu_text, L"增量整理") &&
-                 wcsstr(menu_text, L"5 项"));
-    DestroyMenu(summary_menu);
-    Library before_menu = {0};
-    library_clone(&before_menu, &a.library);
-    J *menu_repo;
-    size_t mi, mn;
-    yyjson_mut_arr_foreach(jget(root(&a.library), "repos"), mi, mn, menu_repo) {
-        char stamp[17];
-        repo_fingerprint(menu_repo, stamp);
-        jtext(&a.library, menu_repo, "summary_language", "zh");
-        jtext(&a.library, menu_repo, "summary_source", stamp);
-        jtext(&a.library, menu_repo, "summary_status", "ready");
-        jtext(&a.library, menu_repo, "ai_summary", "已有中文概括。");
-    }
-    summary_menu = summary_menu_create();
-    ui_check(&report, "current summaries disable incremental but keep full enabled",
-             (GetMenuState(summary_menu, 1, MF_BYCOMMAND) & MF_GRAYED) &&
-                 !(GetMenuState(summary_menu, 2, MF_BYCOMMAND) & MF_GRAYED));
-    DestroyMenu(summary_menu);
-    char requested[17];
-    repo_fingerprint(find_repo(&a.library, 1001), requested);
-    jtext(&a.library, find_repo(&a.library, 1001), "summary_requested", requested);
-    a.filter = 1;
-    rebuild_visible();
-    ui_check(&report, "pending full work stays visible in incremental filter",
-             summary_count(&a.library, false) == 1 && a.visible_count == 1);
-    a.filter = 0;
-    library_free(&a.library);
-    a.library = before_menu;
-    rebuild_visible();
-    ui_dialog_command = IDCANCEL;
-    ui_check(&report, "full summary confirmation can cancel without starting work",
-             !summary_confirm(5) && !a.job);
-    ui_dialog_command = IDYES;
-    ui_check(&report, "full summary requires explicit confirmation", summary_confirm(5) && !a.job);
-    Job busy_profile = {0};
-    busy_profile.kind = JOB_PROFILE;
-    a.job = &busy_profile;
-    ui_check(&report, "profile activity belongs to AI action instead of Sync",
-             !strcmp(library_ai_label(), "AI 整理中…") && !strcmp(library_sync_label(), "同步"));
-    busy_profile.kind = JOB_SYNC;
-    ui_check(&report, "Sync activity does not mark AI as running",
-             !strcmp(library_ai_label(), "AI 整理 ▾") && !strcmp(library_sync_label(), "同步中…"));
-    a.job = NULL;
-    int edits = 0, checks = 0;
-    for (HWND h = GetWindow(a.window, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
-        wchar_t cls[40];
-        GetClassNameW(h, cls, 40);
-        if (!wcscmp(cls, L"Edit"))
-            edits++;
-        if (!wcscmp(cls, L"Button"))
-            checks++;
-    }
-    ui_check(&report, "only five inputs and no authorization checkbox", edits == 5 && checks == 0);
-    J *r = find_repo(&a.library, 1001);
-    ui_check(&report, "unprocessed card uses original About",
-             !strcmp(repo_caption(r), jstr(r, "description")));
-    char stamp[17];
-    repo_fingerprint(r, stamp);
-    jtext(&a.library, r, "ai_summary", "中文项目概括");
-    jtext(&a.library, r, "summary_status", "ready");
-    jtext(&a.library, r, "summary_language", "zh");
-    jtext(&a.library, r, "summary_source", stamp);
-    ui_check(&report, "Chinese summary takes precedence", !strcmp(repo_caption(r), "中文项目概括"));
-    jtext(&a.library, r, "summary_status", "insufficient");
-    ui_check(&report, "insufficient summary falls back to About",
-             !strcmp(repo_caption(r), jstr(r, "description")));
-    SetWindowTextW(a.search, L"Pulse");
-    a.hovered_card = 0;
-    a.hover = a.focus = -1;
-    paint();
-    ui_check(&report, "native search finds card", a.visible_count == 1);
-    int body = target_index(ACT_OPEN, 1001), star = target_index(ACT_STAR, 1001),
-        summary = target_index(ACT_SUMMARY, 1001);
-    ui_check(&report, "card has direct GitHub action and independent commands",
-             body >= 0 && star >= 0 && summary >= 0);
-    ui_check(&report, "hidden commands cannot be clicked",
-             star >= 0 && a.targets[star].mouse_hidden &&
-                 hit(a.targets[star].r.left + 20, a.targets[star].r.top + 10) == body);
-    a.hover = body;
-    paint();
-    ui_check(&report, "hover survives target rebuild", card_active(1001));
-    body = target_index(ACT_OPEN, 1001);
-    star = target_index(ACT_STAR, 1001);
-    ui_check(&report, "visible body excludes command hit areas",
-             body >= 0 && star >= 0 && a.targets[body].r.bottom <= a.targets[star].r.top);
-    Target command = a.targets[star];
-    LPARAM command_point =
-        MAKELPARAM((int)((command.r.left + 20) * a.dpi / 96), (int)((command.r.top + 12) * a.dpi / 96));
-    SendMessageW(a.window, WM_LBUTTONDOWN, MK_LBUTTON, command_point);
-    paint(); /* Hidden QA windows do not receive compositor-driven WM_PAINT. */
-    ui_check(&report, "card command press stays separate from repository open",
-             a.pressed_action == ACT_STAR && a.pressed_id == 1001 && pressed(ACT_STAR, 1001));
-    SendMessageW(a.window, WM_LBUTTONUP, 0, MAKELPARAM(2, 2));
-    ui_check(&report, "card command canceled outside never starts a task", !a.job && !a.pressed_action);
-    a.focus = target_index(ACT_SUMMARY, 1001);
-    a.hover = -1;
-    SetFocus(a.window);
-    paint();
-    ui_check(&report, "keyboard focus exposes card actions", card_active(1001));
-    SetWindowTextW(a.search, L"不存在的项目");
-    ui_check(&report, "empty search", a.visible_count == 0);
-    SetWindowTextW(a.search, L"");
-    a.focus = a.hover = -1;
-    set_page(PAGE_PROFILE);
-    paint();
-    unsigned counts[6];
-    ui_check(&report, "portrait ratios retained",
-             profile_counts(jget(root(&a.library), "profile"), counts) == 5 && counts[1] == 2);
-    unsigned profile_commands = 0;
-    for (int i = 0; i < a.target_count; i++)
-        profile_commands += a.targets[i].action == ACT_PROFILE;
-    char *reflection = profile_reflection(jget(root(&a.library), "profile"));
-    ui_check(&report, "portrait has one update command and one connected paragraph",
-             profile_commands == 1 && reflection && !strchr(reflection, '\n') &&
-                 !strstr(reflection, "Pulse"));
-    mem_free(reflection);
-    perform(ACT_DIMENSION, 1);
-    paint();
-    ui_check(&report, "portrait evidence still expands", a.expanded_dimension == 1 && a.scroll_limit > 0);
-    perform(ACT_EVIDENCE, 1005);
-    paint();
-    ui_check(&report, "portrait evidence reveals a card",
-             a.page == PAGE_LIBRARY && a.selected == 1005 && a.visible_count == 5);
-    set_page(PAGE_SETTINGS);
-    paint();
-    ui_check(&report, "default AI concurrency is five", a.concurrency == 5);
-    perform(ACT_CONCURRENCY, 10);
-    ui_check(&report, "concurrency changes apply without Save",
-             a.concurrency == 10 && ai_concurrency(&a.library) == 10 && !a.settings_dirty);
-    bool light = a.light;
-    perform(ACT_THEME, 0);
-    ui_check(&report, "theme retains automatic settings",
-             a.light != light && a.concurrency == 10 && !a.settings_dirty);
-    SetFocus(a.aiurl);
-    SetWindowTextW(a.aiurl, L"https://model.example");
-    SendMessageW(a.window, WM_TIMER, 5, 0);
-    ui_check(&report, "typing automatically persists without rewriting input",
-             !strcmp(jstr(jget(root(&a.library), "settings"), "ai_url"), "https://model.example") &&
-                 GetWindowTextLengthW(a.aiurl) == 21 && !a.settings_dirty);
-    SetFocus(a.window);
-    ui_check(&report, "API address completes on leaving input",
-             !strcmp(jstr(jget(root(&a.library), "settings"), "ai_url"),
-                     "https://model.example/v1/chat/completions"));
-    SendMessageW(a.window, WM_SETCURSOR, (WPARAM)a.window, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-    ui_check(&report, "arrow cursor over application", GetCursor() == LoadCursorW(NULL, IDC_ARROW));
-    SendMessageW(a.aiurl, WM_SETCURSOR, (WPARAM)a.aiurl, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-    ui_check(&report, "arrow cursor over native inputs", GetCursor() == LoadCursorW(NULL, IDC_ARROW));
-    SettingsFrame frame = settings_frame();
-    ui_check(&report, "settings column centered in content area",
-             frame.x - a.side == a.width - frame.x - frame.w && frame.w <= 720);
-    float previous_width = a.width;
-    a.width = 1920;
-    frame = settings_frame();
-    ui_check(&report, "fullscreen settings keep equal side margins",
-             frame.w == 720 && frame.x - a.side == a.width - frame.x - frame.w);
-    a.width = previous_width;
-    int theme_target = target_index(ACT_THEME, 0);
-    if (theme_target >= 0) {
-        Target t = a.targets[theme_target];
-        LPARAM point = MAKELPARAM((int)((t.r.left + 20) * a.dpi / 96), (int)((t.r.top + 12) * a.dpi / 96));
-        bool previous = a.light;
-        SendMessageW(a.window, WM_LBUTTONDOWN, MK_LBUTTON, point);
-        paint();
-        ui_check(&report, "button down has feedback before activation",
-                 a.light == previous && a.pressed_action == ACT_THEME && pressed(ACT_THEME, 0));
-        SendMessageW(a.window, WM_LBUTTONUP, 0, point);
-        ui_check(&report, "button activates on release", a.light != previous && !a.pressed_action);
-        SendMessageW(a.window, WM_LBUTTONDOWN, MK_LBUTTON, point);
-        SendMessageW(a.window, WM_LBUTTONUP, 0, MAKELPARAM(2, 2));
-        ui_check(&report, "releasing outside cancels click", a.light != previous && !a.pressed_action);
-    }
-    paint();
-    int token = -1, url = -1, connect = target_index(ACT_CONNECT, 0);
-    for (int i = 0; i < a.target_count; i++) {
-        if (a.targets[i].child == a.ghkey)
-            token = i;
-        if (a.targets[i].child == a.aiurl)
-            url = i;
-    }
-    ui_check(&report, "settings keyboard follows visible order",
-             token >= 0 && connect > token && url > connect);
-    scroll_by(400);
-    paint();
-    ui_check(&report, "settings scroll remains usable", a.setting_scroll > 0 && a.scroll_limit > 0);
-    paint();
-    ui_check(&report, "settings hide updates until newer version and expose Star me",
-             target_index(ACT_RELEASE, 0) < 0 && target_index(ACT_STAR_ME, 0) >= 0);
-    int test_link = target_index(ACT_AI_TEST, 0), theme_link = target_index(ACT_THEME, 0);
-    int data_link = target_index(ACT_DIR, 0), star_link = target_index(ACT_STAR_ME, 0);
-    ui_check(&report, "settings right actions share width and alignment",
-             test_link >= 0 && theme_link >= 0 && data_link >= 0 && star_link >= 0 &&
-                 a.targets[test_link].r.right == a.targets[theme_link].r.right &&
-                 a.targets[test_link].r.right == a.targets[data_link].r.right &&
-                 a.targets[test_link].r.right == a.targets[star_link].r.right &&
-                 a.targets[test_link].r.right - a.targets[test_link].r.left == 112);
-    update_start();
-    ui_check(&report, "isolated previews never check real releases", a.update == NULL);
-    a.update = mem_alloc(sizeof(*a.update));
-    a.update->cancel = CreateEventW(NULL, TRUE, FALSE, NULL);
-    a.update->ok = true;
-    strcpy_s(a.update->latest, 32, "v99.0.0");
-    SendMessageW(a.window, WM_UPDATE, 0, (LPARAM)a.update);
-    ui_check(&report, "new version result reaches settings and releases worker state",
-             !a.update && version_newer(a.latest, APP_VERSION));
-    paint();
-    ui_check(&report, "newer version alone exposes update action", target_index(ACT_RELEASE, 0) >= 0);
-    strcpy_s(a.latest, sizeof(a.latest), APP_VERSION);
-    paint();
-    ui_check(&report, "current version has no update action", target_index(ACT_RELEASE, 0) < 0);
-    a.settings_dirty = false;
-    set_page(PAGE_DISCOVER);
-    preview_discoveries();
-    rebuild_visible();
-    paint();
-    ui_check(&report, "discovery uses six identical card layouts",
-             a.visible_count == 6 && card_columns() == 3);
-    ui_check(&report, "discovery has no sorting or saved filter",
-             target_index(ACT_SORT, 0) < 0 && target_index(ACT_FILTER, 2) < 0);
-    uint64_t id = jnum(a.visible[0], "id");
-    ui_check(&report, "discovery card commands",
-             target_index(ACT_OPEN, id) >= 0 && target_index(ACT_STAR, id) >= 0 &&
-                 target_index(ACT_SUMMARY, id) >= 0 && target_index(ACT_IGNORE, id) >= 0);
-    size_t before = a.visible_count;
-    perform(ACT_IGNORE, id);
-    ui_check(&report, "ignore removes only chosen card", a.visible_count + 1 == before);
-    Job blocked = {0};
-    a.job = &blocked;
-    layout();
-    paint();
-    ui_check(&report, "settings and Star mutations blocked while a task runs",
-             target_index(ACT_STAR, jnum(a.visible[0], "id")) < 0);
-    a.job = NULL;
-    layout();
-    a.settings_dirty = false;
-    set_page(PAGE_LIBRARY);
-    a.scroll = 0;
-    rebuild_visible();
-    Job batch = {0};
-    batch.kind = JOB_SUMMARY;
-    batch.cancel = CreateEventW(NULL, TRUE, FALSE, NULL);
-    batch.base_revision = a.library.revision;
-    library_clone(&batch.library, &a.library);
-    char resume_stamp[17];
-    repo_fingerprint(find_repo(&batch.library, 1001), resume_stamp);
-    jtext(&batch.library, find_repo(&batch.library, 1001), "summary_requested", resume_stamp);
-    library_touch(&batch.library);
-    a.job = &batch;
-    ui_check(&report, "complete summary batch commits on UI thread",
-             SendMessageW(a.window, WM_BATCH, 0, (LPARAM)&batch) &&
-                 a.library.revision == batch.library.revision);
-    uint64_t revision = a.library.revision;
-    SetEvent(batch.cancel);
-    ui_check(&report, "canceled late batch never commits",
-             !SendMessageW(a.window, WM_BATCH, 0, (LPARAM)&batch) && a.library.revision == revision);
-    ResetEvent(batch.cancel);
-    Storage previous_storage = a.storage, isolated = {0};
-    char save_error[1024] = {0};
-    wchar_t test_dir[512], locked_path[32768];
-    swprintf_s(test_dir, 512, L"artifacts\\ui-save-%lu", GetCurrentProcessId());
-    bool prepared =
-        storage_init(&isolated, test_dir, save_error) && storage_save(&isolated, &a.library, save_error);
-    storage_path(&isolated, L"library.json", locked_path);
-    HANDLE locked =
-        CreateFileW(locked_path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    a.storage = isolated;
-    library_touch(&batch.library);
-    ui_check(&report, "failed batch save preserves previously committed data",
-             prepared && locked != INVALID_HANDLE_VALUE &&
-                 !SendMessageW(a.window, WM_BATCH, 0, (LPARAM)&batch) && a.library.revision == revision);
-    if (locked != INVALID_HANDLE_VALUE)
-        CloseHandle(locked);
-    Library restarted = {0};
-    bool restart_ok = storage_load(&isolated, &restarted, save_error);
-    ui_check(&report, "restart restores unfinished full-summary intent",
-             restart_ok && !strcmp(jstr(find_repo(&restarted, 1001), "summary_requested"), resume_stamp));
-    ui_check(&report, "restart restores saved repositories and profile",
-             restart_ok &&
-                 yyjson_mut_arr_size(jget(root(&restarted), "repos")) ==
-                     yyjson_mut_arr_size(jget(root(&a.library), "repos")) &&
-                 !strcmp(jstr(jget(root(&restarted), "profile"), "summary"),
-                         jstr(jget(root(&a.library), "profile"), "summary")));
-    if (restart_ok) {
-        library_free(&a.library);
-        a.library = restarted;
-        memset(&restarted, 0, sizeof(restarted));
-        set_settings_edits();
-        rebuild_visible();
-        ui_check(&report, "restarted native cards match persisted data", a.visible_count > 0);
-    }
-    library_free(&restarted);
-    a.storage = previous_storage;
-    a.job = NULL;
-    library_free(&batch.library);
-    CloseHandle(batch.cancel);
-    a.storage.github_key = str_copy("ui-test-token");
-    a.storage.ai_key = str_copy("ui-model-key");
-    perform(ACT_DISCONNECT, 0);
-    ui_check(&report, "disconnect retains model key and data",
-             !*a.storage.github_key && !strcmp(a.storage.ai_key, "ui-model-key") &&
-                 a.library.revision == revision);
-    ui_check(&report, "native tooltip exists", IsWindow(a.tooltip));
-    ui_check(&report, "preview avatar pixels available", avatar_pixels(123, "", false) != NULL);
-    LOGFONTW font = {0};
-    GetObjectW(a.font, sizeof(font), &font);
-    ui_check(&report, "native font respects DPI", font.lfHeight == -MulDiv(14, a.dpi, 96));
-    a.focus = -1;
-    SetFocus(a.window);
-    keyboard_tab(false);
-    ui_check(&report, "Tab moves target focus", a.focus >= 0);
-    Job *completed = mem_alloc(sizeof(*completed));
-    completed->kind = JOB_AI_TEST;
-    error_set(completed->error, sizeof(completed->error), "UI race fixture");
-    a.job = completed;
-    PostMessageW(a.window, WM_JOB, 0, (LPARAM)completed);
-    SetTimer(a.window, 4, 120, NULL);
-    SendMessageW(a.window, WM_CLOSE, 0, 0);
-    ui_check(&report, "completion during close confirmation", !IsWindow(a.window) && a.job == NULL);
-    buf_add(&report, a.ui_failures ? "UI RESULT FAIL\n" : "UI RESULT PASS\n");
-    file_write(a.ui_test_report, report.data, report.len);
-    buf_drop(&report);
-}
+#include "ui_checks.h"
 #else
 static void run_ui_tests(void) {
     paint();
